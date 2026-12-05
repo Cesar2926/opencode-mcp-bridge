@@ -11,7 +11,7 @@ Plugin nativo de Antigravity con servidor MCP (`stdio`, Bun/TypeScript) para del
 ## Instalación
 
 ```bash
-git clone <URL_DEL_REPO> OpenCodeSubAgent
+git clone https://github.com/Cesar2926/opencode-mcp-bridge.git OpenCodeSubAgent
 cd OpenCodeSubAgent
 bun install
 ```

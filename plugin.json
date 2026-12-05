@@ -6,6 +6,7 @@
   "author": {
     "name": "César Ostos"
   },
+  "repository": "https://github.com/Cesar2926/opencode-mcp-bridge",
   "suggestedPrompts": [
     "Delega a OpenCode (tier free, readonly) un resumen de este módulo",
     "Delega a OpenCode (tier fast, worker) la implementación de este cambio con tests",

@@ -246,7 +246,7 @@ Encapsula la interacción con `@opencode/sdk` detrás de una interfaz inyectable
 ### Alternative D: Host `@opencode/sdk` efímero por job usando el `opencode.db` estándar del usuario
 
 *   **Pros**: Libera los watchers de Windows al cerrar cada host antes de borrar el worktree y no altera la ruta de base de datos por defecto de OpenCode.
-*   **Cons**: Varios jobs paralelos compiten por escritura sobre el mismo archivo SQLite (`C:\Users\cesar\.local\share\opencode\opencode.db`), exponiendo a errores `SQLITE_BUSY`, y dejan sesiones efímeras registradas en la base de datos personal del usuario ante fallos abruptos.
+*   **Cons**: Varios jobs paralelos compiten por escritura sobre el mismo archivo SQLite (`~/.local/share/opencode/opencode.db`), exponiendo a errores `SQLITE_BUSY`, y dejan sesiones efímeras registradas en la base de datos personal del usuario ante fallos abruptos.
 *   **Reason for Rejection**: Rejected by author: al verificarse empíricamente que `OPENCODE_DB=:memory:` conserva las credenciales almacenadas (`OpenCode`, `OpenCode Go` y `OpenCode Go 2`), el aislamiento de BD elimina la contención SQLite y evita ensuciar `opencode.db` sin perder autenticación.
 
 ### Alternative E: Worktrees gestionados exclusivamente con `opencode.worktree.create()` en lugar de `git stash create`
