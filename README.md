@@ -67,7 +67,8 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 
 | Variable | Uso |
 | :--- | :--- |
-| `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free` vía CLI oficial `opencode run --standalone`, sin requerir Go) o `"go"` (activa `opencode-go/*` vía `@opencode/sdk` en `fast` y `reasoning`, manteniendo `tier: "free"` operativo). |
+| `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free` vía CLI oficial `opencode run --standalone`, sin requerir Go) o `"go"` (activa `opencode-go/*` vía CLI oficial en `fast` y `reasoning`, manteniendo `tier: "free"` operativo). |
+| `OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS` | Límite máximo de subagentes CLI ejecutándose en paralelo (entero `>= 1`, por defecto `3`). |
 | `REPO_PATH` | Repositorio destino por defecto cuando no se envía `repo_path`. |
 | `OPENCODE_API_KEY` | Token opcional si no usas credenciales guardadas en `opencode auth`. |
 | `OPENCODE_BRIDGE_FREE_MODELS` | Lista CSV ordenada de modelos para el tier `free` (prioridad sobre el perfil). |
@@ -94,4 +95,4 @@ bun test
 bun run smoke
 ```
 
-> **Advertencia:** `bun run smoke` ejecuta una consulta real en modo `readonly` contra los 3 tiers (`free`, `fast`, `reasoning`) usando las credenciales locales de `opencode auth`, por lo que **consume cuota real** de OpenCode y OpenCode Go.
+> **Advertencia:** `bun run smoke` ejecuta consultas reales en modo `readonly` contra los 3 tiers (`free`, `fast`, `reasoning`), 2 jobs en paralelo y una prueba de bloqueo de permisos usando las credenciales locales de `opencode auth`, por lo que **consume cuota real** de OpenCode (o OpenCode Go si `OPENCODE_BRIDGE_PROFILE=go`).

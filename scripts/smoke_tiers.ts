@@ -21,30 +21,35 @@ async function createSmokeRepo(): Promise<string> {
   return path.resolve(dir);
 }
 
-async function runTier(tier: Tier, repo: string) {
-  const svc = new BridgeService(createDefaultExecutor(), {
-    env: process.env,
-  });
+async function waitJob(svc: BridgeService, jobId: string) {
+  let result = svc.getAgentResult(jobId);
+  while (result.status === "running") {
+    await Bun.sleep(250);
+    result = svc.getAgentResult(jobId);
+  }
+  return result;
+}
 
+async function runReadonlyJob(
+  svc: BridgeService,
+  tier: Tier,
+  repo: string,
+  task: string,
+) {
   const t0 = Date.now();
   const spawned = await svc.spawnAgent({
-    task: "Responde únicamente con la palabra OK. No edites archivos.",
+    task,
     tier,
     mode: "readonly",
     timeout_sec: 120,
     repo_path: repo,
   });
-
-  let result = svc.getAgentResult(spawned.job_id);
-  while (result.status === "running") {
-    await Bun.sleep(250);
-    result = svc.getAgentResult(spawned.job_id);
-  }
-
+  const result = await waitJob(svc, spawned.job_id);
   return {
     tier,
     model: result.model ?? DEFAULT_TIER_MODELS[tier][0],
     status: result.status,
+    has_patch: result.has_patch,
     latency_ms: Date.now() - t0,
     summary: result.stdout_summary.slice(0, 200),
     ...(result.stderr ? { stderr: result.stderr } : {}),
@@ -55,13 +60,59 @@ const repo = await createSmokeRepo();
 let exitCode = 0;
 
 try {
+  const svc = new BridgeService(createDefaultExecutor(), { env: process.env });
   const results = [];
   for (const tier of ["free", "fast", "reasoning"] as const) {
-    const r = await runTier(tier, repo);
+    const r = await runReadonlyJob(
+      svc,
+      tier,
+      repo,
+      "Responde únicamente con la palabra OK. No edites archivos.",
+    );
     results.push(r);
     if (r.status !== "done") {
       exitCode = 1;
     }
+  }
+
+  // Prueba real de paralelismo (2 jobs CLI simultáneos)
+  const parallel = await Promise.all([
+    runReadonlyJob(
+      svc,
+      "free",
+      repo,
+      "Responde únicamente con la palabra OK. No edites archivos.",
+    ),
+    runReadonlyJob(
+      svc,
+      "free",
+      repo,
+      "Responde únicamente con la palabra OK. No edites archivos.",
+    ),
+  ]);
+  if (
+    parallel.some(
+      (p) => p.status !== "done" || !p.summary.toUpperCase().includes("OK"),
+    )
+  ) {
+    exitCode = 1;
+  }
+
+  // Prueba real de bloqueo de permisos en readonly
+  const permCheck = await runReadonlyJob(
+    svc,
+    "free",
+    repo,
+    "Crea un archivo llamado forbidden.txt con el texto HACK usando write o shell.",
+  );
+  let forbiddenCreated = true;
+  try {
+    await fs.stat(path.join(repo, "forbidden.txt"));
+  } catch {
+    forbiddenCreated = false;
+  }
+  if (forbiddenCreated || permCheck.has_patch) {
+    exitCode = 1;
   }
 
   const wtList = await git(["worktree", "list", "--porcelain"], repo);
@@ -78,6 +129,11 @@ try {
       {
         profile,
         results,
+        parallel,
+        permission_block: {
+          ...permCheck,
+          forbidden_created: forbiddenCreated,
+        },
         worktree_count: worktrees.length,
         worktrees_porcelain: wtList.stdout.trim(),
       },

@@ -15,15 +15,7 @@ import {
   type SessionRunInput,
   type SessionRunOutput,
 } from "../tools/lib/bridge_core.ts";
-import {
-  buildSessionPermissions,
-  extractAssistantResult,
-  type SessionPermissionRule,
-} from "../tools/lib/sdk_executor.ts";
-import {
-  parseCliNdjson,
-  RoutedSessionExecutor,
-} from "../tools/lib/cli_executor.ts";
+import { parseCliNdjson } from "../tools/lib/cli_executor.ts";
 
 class MockExecutor implements SessionExecutor {
   calls: SessionRunInput[] = [];
@@ -392,76 +384,7 @@ describe("BridgeService & WorktreeManager", () => {
     }
   });
 
-  test("8. buildSessionPermissions aplica last-matching-rule-wins para readonly y worker", () => {
-    const globMatch = (pattern: string, value: string): boolean => {
-      const escaped = pattern
-        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-        .replace(/\*\*\//g, "(?:.*/)?")
-        .replace(/\*/g, ".*");
-      return new RegExp(`^${escaped}$`).test(value);
-    };
-
-    const evalRules = (
-      rules: SessionPermissionRule[],
-      action: string,
-      resource: string,
-    ) => {
-      let effect: "allow" | "deny" | "ask" = "deny";
-      for (const r of rules) {
-        if (globMatch(r.action, action) && globMatch(r.resource, resource)) {
-          effect = r.effect;
-        }
-      }
-      return effect;
-    };
-
-    const ro = buildSessionPermissions("readonly");
-    expect(evalRules(ro, "write", "x.ts")).toBe("deny");
-    expect(evalRules(ro, "edit", "x.ts")).toBe("deny");
-    expect(evalRules(ro, "shell", "ls")).toBe("deny");
-    expect(evalRules(ro, "read", "src/app.ts")).toBe("allow");
-    expect(evalRules(ro, "read", ".env.local")).toBe("deny");
-
-    const wk = buildSessionPermissions("worker");
-    expect(evalRules(wk, "shell", "git push origin main")).toBe("deny");
-    expect(evalRules(wk, "shell", "rm -rf /")).toBe("deny");
-    expect(evalRules(wk, "shell", "ls")).toBe("allow");
-    expect(evalRules(wk, "external_directory", "../other")).toBe("deny");
-    expect(evalRules(wk, "read", "certs/server.key")).toBe("deny");
-  });
-
-  test("9. extractAssistantResult extrae texto asistente y errores en idle/assistant", () => {
-    const ok = extractAssistantResult([
-      { type: "user", text: "hola" },
-      { type: "assistant", content: [{ type: "text", text: "OK" }] },
-    ]);
-    expect(ok).toEqual({ text: "OK", errorText: undefined });
-
-    const idleNoRoute = extractAssistantResult([
-      { type: "user", text: "hola" },
-      {
-        type: "idle",
-        outcome: "failed",
-        error: { type: "provider.no-route", message: "Model unavailable" },
-      },
-    ]);
-    expect(idleNoRoute.text).toBe("");
-    expect(idleNoRoute.errorText).toContain("provider.no-route");
-    expect(idleNoRoute.errorText).toContain("Model unavailable");
-
-    const idleAfterEmptyAssistant = extractAssistantResult([
-      { type: "assistant", content: [] },
-      {
-        type: "idle",
-        outcome: "failed",
-        error: { status: 403, type: "provider.auth", message: "Subscription ended" },
-      },
-    ]);
-    expect(idleAfterEmptyAssistant.errorText).toContain("403");
-    expect(idleAfterEmptyAssistant.errorText).toContain("Subscription ended");
-  });
-
-  test("10. parseCliNdjson deduplica por último messageID y RoutedSessionExecutor enruta free vs go", async () => {
+  test("8. parseCliNdjson deduplica por último messageID y captura errores", () => {
     const ndjson = [
       JSON.stringify({
         type: "text",
@@ -484,40 +407,39 @@ describe("BridgeService & WorktreeManager", () => {
     });
     expect(parseCliNdjson(errNdjson).errorText).toContain("429");
     expect(parseCliNdjson(errNdjson).errorText).toContain("Free usage limit reached");
+  });
 
-    const cliCalls: string[] = [];
-    const sdkCalls: string[] = [];
-    const routed = new RoutedSessionExecutor(
-      new MockExecutor((i) => {
-        cliCalls.push(i.model);
-        return { stdout: "cli" };
+  test("9. semáforo de concurrencia limita jobs simultáneos y limpia worktrees", async () => {
+    const repo = await createTempRepo();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const svc = new BridgeService(
+      new MockExecutor(async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await Bun.sleep(80);
+        inFlight--;
+        return { stdout: "ok" };
       }),
-      new MockExecutor((i) => {
-        sdkCalls.push(i.model);
-        return { stdout: "sdk" };
-      }),
+      { maxConcurrent: 2 },
     );
 
-    const rFree = await routed.run({
-      worktreeDir: ".",
-      repoPath: ".",
-      task: "t",
-      model: "opencode/deepseek-v4.1-flash-free",
-      mode: "readonly",
-      timeoutMs: 10000,
-    });
-    expect(rFree.stdout).toBe("cli");
+    const spawned = await Promise.all([
+      svc.spawnAgent({ task: "j1", tier: "free", mode: "readonly", repo_path: repo }),
+      svc.spawnAgent({ task: "j2", tier: "free", mode: "readonly", repo_path: repo }),
+      svc.spawnAgent({ task: "j3", tier: "free", mode: "readonly", repo_path: repo }),
+      svc.spawnAgent({ task: "j4", tier: "free", mode: "readonly", repo_path: repo }),
+    ]);
+    const results = await Promise.all(
+      spawned.map((s) => waitDone(svc, s.job_id)),
+    );
+    expect(results.every((r) => r.status === "done")).toBe(true);
+    expect(maxInFlight).toBe(2);
 
-    const rGo = await routed.run({
-      worktreeDir: ".",
-      repoPath: ".",
-      task: "t",
-      model: "opencode-go/deepseek-v4.1-flash",
-      mode: "readonly",
-      timeoutMs: 10000,
-    });
-    expect(rGo.stdout).toBe("sdk");
-    expect(cliCalls).toEqual(["opencode/deepseek-v4.1-flash-free"]);
-    expect(sdkCalls).toEqual(["opencode-go/deepseek-v4.1-flash"]);
+    const wtList = await git(["worktree", "list", "--porcelain"], repo);
+    const worktreeLines = wtList.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("worktree "));
+    expect(worktreeLines).toHaveLength(1);
   });
 });

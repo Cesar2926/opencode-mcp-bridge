@@ -38,6 +38,7 @@
         "edit": "allow",
         "bash": {
           "*": "allow",
+          "git commit*": "deny",
           "git push*": "deny",
           "rm -rf*": "deny",
           "rm -fr*": "deny",
@@ -53,6 +54,7 @@
         },
         "shell": {
           "*": "allow",
+          "git commit*": "deny",
           "git push*": "deny",
           "rm -rf*": "deny",
           "rm -fr*": "deny",

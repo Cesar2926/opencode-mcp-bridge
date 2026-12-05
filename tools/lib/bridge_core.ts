@@ -293,14 +293,44 @@ export class BridgeService {
   private readonly env: Record<string, string | undefined>;
   private readonly now: () => number;
   private readonly breaker: TierCircuitBreaker;
+  private readonly maxConcurrent: number;
+  private activeJobs = 0;
+  private readonly waitQueue: Array<() => void> = [];
 
   constructor(
     private readonly executor: SessionExecutor,
-    opts?: { env?: Record<string, string | undefined>; now?: () => number },
+    opts?: {
+      env?: Record<string, string | undefined>;
+      now?: () => number;
+      maxConcurrent?: number;
+    },
   ) {
     this.env = opts?.env ?? process.env;
     this.now = opts?.now ?? Date.now;
     this.breaker = new TierCircuitBreaker(this.now);
+    const parsedMax = Number(this.env.OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS);
+    this.maxConcurrent =
+      opts?.maxConcurrent ??
+      (Number.isInteger(parsedMax) && parsedMax >= 1 ? parsedMax : 3);
+  }
+
+  private acquireSlot(): Promise<void> {
+    if (this.activeJobs < this.maxConcurrent) {
+      this.activeJobs++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.waitQueue.push(() => {
+        this.activeJobs++;
+        resolve();
+      });
+    });
+  }
+
+  private releaseSlot(): void {
+    this.activeJobs = Math.max(0, this.activeJobs - 1);
+    const next = this.waitQueue.shift();
+    if (next) next();
   }
 
   async spawnAgent(input: SpawnInput) {
@@ -350,8 +380,11 @@ export class BridgeService {
     if (!job) return;
     let worktreeDir: string | undefined;
     let nextStatus: JobStatus = "failed";
+    let acquired = false;
 
     try {
+      await this.acquireSlot();
+      acquired = true;
       const created = await createWorktree(job.repoPath, jobId);
       worktreeDir = created.worktreeDir;
       const baseRef = created.baseRef;
@@ -412,6 +445,9 @@ export class BridgeService {
     } finally {
       if (worktreeDir) {
         await cleanupWorktree(job.repoPath, worktreeDir);
+      }
+      if (acquired) {
+        this.releaseSlot();
       }
       job.status = nextStatus;
       job.finishedAt = this.now();

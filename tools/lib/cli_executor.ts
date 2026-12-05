@@ -5,11 +5,6 @@ import {
   type SessionRunInput,
   type SessionRunOutput,
 } from "./bridge_core.ts";
-import { SdkSessionExecutor } from "./sdk_executor.ts";
-
-export function isFreeModel(model: string): boolean {
-  return model.startsWith("opencode/") && model.endsWith("-free");
-}
 
 export function parseCliNdjson(stdout: string): {
   text: string;
@@ -126,22 +121,6 @@ export class CliSessionExecutor implements SessionExecutor {
   }
 }
 
-export class RoutedSessionExecutor implements SessionExecutor {
-  constructor(
-    private readonly cli: SessionExecutor,
-    private readonly sdk: SessionExecutor,
-  ) {}
-
-  run(input: SessionRunInput): Promise<SessionRunOutput> {
-    return isFreeModel(input.model)
-      ? this.cli.run(input)
-      : this.sdk.run(input);
-  }
-}
-
 export function createDefaultExecutor(): SessionExecutor {
-  return new RoutedSessionExecutor(
-    new CliSessionExecutor(),
-    new SdkSessionExecutor(),
-  );
+  return new CliSessionExecutor();
 }

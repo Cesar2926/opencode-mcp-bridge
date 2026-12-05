@@ -4,8 +4,6 @@ import { z } from "zod";
 import { BridgeService } from "./lib/bridge_core.ts";
 import { createDefaultExecutor } from "./lib/cli_executor.ts";
 
-process.env.OPENCODE_DB ??= ":memory:";
-
 const service = new BridgeService(createDefaultExecutor());
 
 const server = new McpServer({
