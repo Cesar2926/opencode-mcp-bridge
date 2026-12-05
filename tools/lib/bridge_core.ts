@@ -26,13 +26,23 @@ export interface SessionExecutor {
   run(input: SessionRunInput): Promise<SessionRunOutput>;
 }
 
-export const DEFAULT_TIER_MODELS: Record<Tier, readonly string[]> = {
-  free: [
-    "opencode/deepseek-v4.1-flash-free",
-    "opencode/mimo-v2.6-flash-free",
-    "opencode/nemotron-3.5-lightning-free",
-    "opencode/hy4-flash-free",
-  ],
+export type ModelProfile = "free" | "go";
+
+const FREE_MODELS_CASCADE = [
+  "opencode/deepseek-v4.1-flash-free",
+  "opencode/mimo-v2.6-flash-free",
+  "opencode/nemotron-3.5-lightning-free",
+  "opencode/hy4-flash-free",
+] as const;
+
+export const FREE_TIER_MODELS: Record<Tier, readonly string[]> = {
+  free: FREE_MODELS_CASCADE,
+  fast: FREE_MODELS_CASCADE,
+  reasoning: FREE_MODELS_CASCADE,
+};
+
+export const GO_TIER_MODELS: Record<Tier, readonly string[]> = {
+  free: FREE_MODELS_CASCADE,
   fast: [
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/glm-5.3-flash",
@@ -47,6 +57,8 @@ export const DEFAULT_TIER_MODELS: Record<Tier, readonly string[]> = {
   ],
 };
 
+export const DEFAULT_TIER_MODELS: Record<Tier, readonly string[]> = FREE_TIER_MODELS;
+
 const TIER_ENV_KEYS: Record<Tier, string> = {
   free: "OPENCODE_BRIDGE_FREE_MODELS",
   fast: "OPENCODE_BRIDGE_FAST_MODELS",
@@ -59,13 +71,20 @@ const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
 export function resolveTierModels(
   env: Record<string, string | undefined> = process.env,
 ): Record<Tier, string[]> {
+  const rawProfile = env.OPENCODE_BRIDGE_PROFILE?.trim().toLowerCase() || "free";
+  if (rawProfile !== "free" && rawProfile !== "go") {
+    throw new Error(
+      `OPENCODE_BRIDGE_PROFILE inválido: "${rawProfile}". Valores permitidos: "free" o "go".`,
+    );
+  }
+  const base = rawProfile === "go" ? GO_TIER_MODELS : FREE_TIER_MODELS;
   const result = {} as Record<Tier, string[]>;
   for (const tier of ["free", "fast", "reasoning"] as const) {
     const raw = env[TIER_ENV_KEYS[tier]];
     const parsed = raw
       ? raw.split(",").map((s) => s.trim()).filter(Boolean)
       : [];
-    result[tier] = parsed.length > 0 ? parsed : [...DEFAULT_TIER_MODELS[tier]];
+    result[tier] = parsed.length > 0 ? parsed : [...base[tier]];
   }
   return result;
 }

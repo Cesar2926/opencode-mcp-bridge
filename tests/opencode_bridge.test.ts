@@ -7,12 +7,19 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   BridgeService,
   DEFAULT_TIER_MODELS,
+  FREE_TIER_MODELS,
+  GO_TIER_MODELS,
   git,
   resolveTierModels,
   type SessionExecutor,
   type SessionRunInput,
   type SessionRunOutput,
 } from "../tools/lib/bridge_core.ts";
+import {
+  buildSessionPermissions,
+  extractAssistantResult,
+  type SessionPermissionRule,
+} from "../tools/lib/sdk_executor.ts";
 
 class MockExecutor implements SessionExecutor {
   calls: SessionRunInput[] = [];
@@ -327,13 +334,29 @@ describe("BridgeService & WorktreeManager", () => {
     expect(fromEnv.repo_path).toBe(repo);
     await waitDone(svcWithEnv, fromEnv.job_id);
 
+    const def = resolveTierModels({});
+    expect(def.free).toEqual([...FREE_TIER_MODELS.free]);
+    expect(def.fast).toEqual([...FREE_TIER_MODELS.fast]);
+    expect(def.reasoning).toEqual([...FREE_TIER_MODELS.reasoning]);
+
+    const goProfile = resolveTierModels({ OPENCODE_BRIDGE_PROFILE: "go" });
+    expect(goProfile.free).toEqual([...GO_TIER_MODELS.free]);
+    expect(goProfile.fast).toEqual([...GO_TIER_MODELS.fast]);
+    expect(goProfile.reasoning).toEqual([...GO_TIER_MODELS.reasoning]);
+
     const custom = resolveTierModels({
+      OPENCODE_BRIDGE_PROFILE: "go",
       OPENCODE_BRIDGE_FREE_MODELS: " m1 , , m2 ",
-      OPENCODE_BRIDGE_FAST_MODELS: "   ",
+      OPENCODE_BRIDGE_FAST_MODELS: "m-fast",
+      OPENCODE_BRIDGE_REASONING_MODELS: "   ",
     });
     expect(custom.free).toEqual(["m1", "m2"]);
-    expect(custom.fast).toEqual([...DEFAULT_TIER_MODELS.fast]);
-    expect(custom.reasoning).toEqual([...DEFAULT_TIER_MODELS.reasoning]);
+    expect(custom.fast).toEqual(["m-fast"]);
+    expect(custom.reasoning).toEqual([...GO_TIER_MODELS.reasoning]);
+
+    expect(() =>
+      resolveTierModels({ OPENCODE_BRIDGE_PROFILE: "invalido" }),
+    ).toThrow(/OPENCODE_BRIDGE_PROFILE/);
   });
 
   test("7. handshake MCP stdio sin REPO_PATH lista exactamente las 3 herramientas", async () => {
@@ -363,5 +386,74 @@ describe("BridgeService & WorktreeManager", () => {
     } finally {
       await client.close();
     }
+  });
+
+  test("8. buildSessionPermissions aplica last-matching-rule-wins para readonly y worker", () => {
+    const globMatch = (pattern: string, value: string): boolean => {
+      const escaped = pattern
+        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*\*\//g, "(?:.*/)?")
+        .replace(/\*/g, ".*");
+      return new RegExp(`^${escaped}$`).test(value);
+    };
+
+    const evalRules = (
+      rules: SessionPermissionRule[],
+      action: string,
+      resource: string,
+    ) => {
+      let effect: "allow" | "deny" | "ask" = "deny";
+      for (const r of rules) {
+        if (globMatch(r.action, action) && globMatch(r.resource, resource)) {
+          effect = r.effect;
+        }
+      }
+      return effect;
+    };
+
+    const ro = buildSessionPermissions("readonly");
+    expect(evalRules(ro, "write", "x.ts")).toBe("deny");
+    expect(evalRules(ro, "edit", "x.ts")).toBe("deny");
+    expect(evalRules(ro, "shell", "ls")).toBe("deny");
+    expect(evalRules(ro, "read", "src/app.ts")).toBe("allow");
+    expect(evalRules(ro, "read", ".env.local")).toBe("deny");
+
+    const wk = buildSessionPermissions("worker");
+    expect(evalRules(wk, "shell", "git push origin main")).toBe("deny");
+    expect(evalRules(wk, "shell", "rm -rf /")).toBe("deny");
+    expect(evalRules(wk, "shell", "ls")).toBe("allow");
+    expect(evalRules(wk, "external_directory", "../other")).toBe("deny");
+    expect(evalRules(wk, "read", "certs/server.key")).toBe("deny");
+  });
+
+  test("9. extractAssistantResult extrae texto asistente y errores en idle/assistant", () => {
+    const ok = extractAssistantResult([
+      { type: "user", text: "hola" },
+      { type: "assistant", content: [{ type: "text", text: "OK" }] },
+    ]);
+    expect(ok).toEqual({ text: "OK", errorText: undefined });
+
+    const idleNoRoute = extractAssistantResult([
+      { type: "user", text: "hola" },
+      {
+        type: "idle",
+        outcome: "failed",
+        error: { type: "provider.no-route", message: "Model unavailable" },
+      },
+    ]);
+    expect(idleNoRoute.text).toBe("");
+    expect(idleNoRoute.errorText).toContain("provider.no-route");
+    expect(idleNoRoute.errorText).toContain("Model unavailable");
+
+    const idleAfterEmptyAssistant = extractAssistantResult([
+      { type: "assistant", content: [] },
+      {
+        type: "idle",
+        outcome: "failed",
+        error: { status: 403, type: "provider.auth", message: "Subscription ended" },
+      },
+    ]);
+    expect(idleAfterEmptyAssistant.errorText).toContain("403");
+    expect(idleAfterEmptyAssistant.errorText).toContain("Subscription ended");
   });
 });

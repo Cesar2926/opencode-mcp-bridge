@@ -38,13 +38,13 @@ Ejecuta `bun install` dentro de esa carpeta y Antigravity lo descubrirá automá
 
 ### Opción B: Registrar vía `~/.gemini/config/plugins.json`
 
-Si clonaste el repositorio en otra carpeta (por ejemplo `~/Projects/OpenCodeSubAgent`), decláralo en `~/.gemini/config/plugins.json`. El cargador escanea **un solo nivel** bajo `path`, por lo que `path` debe apuntar a la carpeta **padre** e `include_only` al nombre exacto de la carpeta clonada:
+Si clonaste el repositorio en otra carpeta (por ejemplo `C:/Users/<tu-usuario>/Projects/OpenCodeSubAgent`), decláralo en `~/.gemini/config/plugins.json` (UTF-8 sin BOM). El cargador escanea **un solo nivel** bajo `path`, por lo que `path` debe apuntar a la carpeta **padre** (en Windows usa ruta absoluta con `/` si `~/` no resuelve) e `include_only` al nombre exacto de la carpeta clonada:
 
 ```json
 {
   "entries": [
     {
-      "path": "~/Projects",
+      "path": "C:/Users/<tu-usuario>/Projects",
       "include_only": ["OpenCodeSubAgent"]
     }
   ]
@@ -67,17 +67,31 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 
 | Variable | Uso |
 | :--- | :--- |
+| `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free`) o `"go"` (activa `opencode-go/*` en `fast` y `reasoning`). |
 | `REPO_PATH` | Repositorio destino por defecto cuando no se envía `repo_path`. |
 | `OPENCODE_API_KEY` | Token opcional si no usas credenciales guardadas en `opencode auth`. |
-| `OPENCODE_BRIDGE_FREE_MODELS` | Lista CSV ordenada de modelos para el tier `free`. |
-| `OPENCODE_BRIDGE_FAST_MODELS` | Lista CSV ordenada de modelos para el tier `fast`. |
-| `OPENCODE_BRIDGE_REASONING_MODELS` | Lista CSV ordenada de modelos para el tier `reasoning`. |
+| `OPENCODE_BRIDGE_FREE_MODELS` | Lista CSV ordenada de modelos para el tier `free` (prioridad sobre el perfil). |
+| `OPENCODE_BRIDGE_FAST_MODELS` | Lista CSV ordenada de modelos para el tier `fast` (prioridad sobre el perfil). |
+| `OPENCODE_BRIDGE_REASONING_MODELS` | Lista CSV ordenada de modelos para el tier `reasoning` (prioridad sobre el perfil). |
+
+### Activar modelos de OpenCode Go
+
+Cuando actives o renueves tu suscripción de **OpenCode Go** en `opencode auth`, puedes cambiar el plugin de `free` a los modelos Go de dos formas (en 1 paso):
+
+1. **Variable de entorno del sistema:** define `OPENCODE_BRIDGE_PROFILE=go` antes de iniciar Antigravity.
+2. **En `mcp_config.json` del plugin:** añade un bloque `"env"` al servidor `opencode-mcp-bridge`:
+   ```json
+   "env": {
+     "OPENCODE_BRIDGE_PROFILE": "go"
+   }
+   ```
 
 ## Verificación
 
 ```bash
 bun run typecheck
 bun test
+bun run smoke
 ```
 
-> Nota: la implementación real de `SdkSessionExecutor` (`@opencode/sdk`) y el comando `bun run smoke` pertenecen al slice S2.
+> **Advertencia:** `bun run smoke` ejecuta una consulta real en modo `readonly` contra los 3 tiers (`free`, `fast`, `reasoning`) usando las credenciales locales de `opencode auth`, por lo que **consume cuota real** de OpenCode y OpenCode Go.

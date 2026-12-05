@@ -5,10 +5,13 @@
   "scripts": {
     "start": "bun run tools/opencode_bridge.ts",
     "typecheck": "bunx tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "smoke": "bun run scripts/smoke_tiers.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@opencode/plugin": "2.4.5",
+    "@opencode/sdk": "2.4.5",
     "zod": "^4"
   },
   "devDependencies": {
