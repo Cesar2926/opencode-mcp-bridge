@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -68,6 +69,10 @@ const TIER_ENV_KEYS: Record<Tier, string> = {
 };
 
 const MAX_STDOUT_CHARS = 4000;
+const MAX_DIFF_PREVIEW_CHARS = 8000;
+const MAX_UNTRACKED_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_UNTRACKED_FILES = 100;
+const SENSITIVE_PATH_RE = /(^|[\\/])\.env($|\.|[\\/])|\.(key|pem)$/i;
 const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
 const AUTH_ERROR_RE =
   /\b401\b|\b403\b|provider\.auth|subscription|invalid credential|unauthorized/i;
@@ -206,18 +211,98 @@ export async function createWorktree(
   jobId: string,
 ): Promise<{ worktreeDir: string; baseRef: string }> {
   const stash = await git(["stash", "create"], repoPath);
-  const baseRef = stash.code === 0 && stash.stdout.trim()
+  const initialRef = stash.code === 0 && stash.stdout.trim()
     ? stash.stdout.trim()
     : "HEAD";
   const worktreeDir = path.join(os.tmpdir(), `opencode-wt-${jobId}`);
   const added = await git(
-    ["worktree", "add", "--detach", worktreeDir, baseRef],
+    ["worktree", "add", "--detach", worktreeDir, initialRef],
     repoPath,
   );
   if (added.code !== 0) {
     throw new Error(`git worktree add falló: ${added.stderr.trim()}`);
   }
+
+  let baseRef = initialRef;
+  const untracked = await git(
+    ["ls-files", "--others", "--exclude-standard", "-z"],
+    repoPath,
+  );
+  if (untracked.code === 0 && untracked.stdout) {
+    const candidates = untracked.stdout.split("\0").filter(Boolean);
+    let copiedCount = 0;
+    for (const rel of candidates) {
+      if (copiedCount >= MAX_UNTRACKED_FILES) break;
+      if (SENSITIVE_PATH_RE.test(rel)) continue;
+      if (rel.split(/[\\/]/).includes("..")) continue;
+      const src = path.join(repoPath, rel);
+      try {
+        const st = await fs.lstat(src);
+        if (!st.isFile() || st.size > MAX_UNTRACKED_FILE_BYTES) continue;
+        const dest = path.join(worktreeDir, rel);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.copyFile(src, dest);
+        copiedCount++;
+      } catch {
+        // Ignorar archivos ilegibles o desaparecidos en vuelo
+      }
+    }
+
+    if (copiedCount > 0) {
+      const staged = await git(["add", "-A"], worktreeDir);
+      if (staged.code === 0) {
+        const committed = await git(
+          [
+            "-c",
+            "user.name=opencode-bridge",
+            "-c",
+            "user.email=bridge@local",
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            "bridge-base",
+          ],
+          worktreeDir,
+        );
+        if (committed.code === 0) {
+          const head = await git(["rev-parse", "HEAD"], worktreeDir);
+          if (head.code === 0 && head.stdout.trim()) {
+            baseRef = head.stdout.trim();
+          }
+        }
+      }
+    }
+  }
+
   return { worktreeDir, baseRef };
+}
+
+export async function cleanupStalePatches(
+  maxAgeMs = 24 * 3_600_000,
+  dir = os.tmpdir(),
+  nowMs = Date.now(),
+): Promise<number> {
+  let deleted = 0;
+  try {
+    const names = await fs.readdir(dir);
+    for (const name of names) {
+      if (!/^opencode-patch-.+\.patch$/.test(name)) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = await fs.stat(fullPath);
+        if (nowMs - st.mtimeMs >= maxAgeMs) {
+          await fs.unlink(fullPath);
+          deleted++;
+        }
+      } catch {
+        // Ignorar errores por archivo individual
+      }
+    }
+  } catch {
+    // Ignorar errores al listar tmpdir
+  }
+  return deleted;
 }
 
 export async function resetWorktree(
@@ -555,7 +640,10 @@ export class BridgeService {
           job.patchPath = cap.patchPath;
           job.diffStat = cap.diffStat;
         }
-        if (this.memory && job.useMemory) {
+        const shouldAutoSave = Boolean(
+          job.contextTopic || (job.mode === "worker" && job.diffStat),
+        );
+        if (this.memory && job.useMemory && shouldAutoSave) {
           const summaryParts = [
             job.diffStat ? `diff: ${job.diffStat}` : "",
             job.stdoutSummary,
@@ -606,9 +694,21 @@ export class BridgeService {
     }
   }
 
-  getAgentResult(jobId: string) {
+  getAgentResult(jobId: string, opts?: { includeDiff?: boolean }) {
     const job = this.jobs.get(jobId);
     if (!job) throw new Error(`Job no encontrado: ${jobId}`);
+    let diffPreview: string | undefined;
+    if (opts?.includeDiff && job.patchPath) {
+      try {
+        const raw = readFileSync(job.patchPath, "utf8");
+        diffPreview =
+          raw.length > MAX_DIFF_PREVIEW_CHARS
+            ? `${raw.slice(0, MAX_DIFF_PREVIEW_CHARS - 3)}...`
+            : raw;
+      } catch {
+        diffPreview = undefined;
+      }
+    }
     return {
       job_id: job.jobId,
       status: job.status,
@@ -616,19 +716,24 @@ export class BridgeService {
       stdout_summary: job.stdoutSummary,
       ...(job.stderr ? { stderr: job.stderr } : {}),
       ...(job.diffStat !== undefined ? { diff_stat: job.diffStat } : {}),
+      ...(diffPreview !== undefined ? { diff_preview: diffPreview } : {}),
       has_patch: Boolean(job.patchPath),
       applied: job.applied,
     };
   }
 
-  async waitForAgentResult(jobId: string, waitSec = 0) {
+  async waitForAgentResult(
+    jobId: string,
+    waitSec = 0,
+    opts?: { includeDiff?: boolean },
+  ) {
     if (!Number.isInteger(waitSec) || waitSec < 0 || waitSec > 60) {
       throw new Error("wait_sec debe ser un entero entre 0 y 60.");
     }
     const job = this.jobs.get(jobId);
     if (!job) throw new Error(`Job no encontrado: ${jobId}`);
     if (waitSec === 0 || job.status !== "running") {
-      return this.getAgentResult(jobId);
+      return this.getAgentResult(jobId, opts);
     }
 
     await new Promise<void>((resolve) => {
@@ -645,7 +750,7 @@ export class BridgeService {
       job.waiters.push(done);
     });
 
-    return this.getAgentResult(jobId);
+    return this.getAgentResult(jobId, opts);
   }
 
   async applyAgentChanges(jobId: string) {

@@ -123,6 +123,68 @@ try {
     exitCode = 1;
   }
 
+  // Prueba E2E real de worker con untracked context.md + includeDiff + applyAgentChanges
+  await Bun.write(
+    path.join(repo, "math.ts"),
+    "export function add(a: number, b: number): number {\n  return a - b;\n}\n",
+  );
+  await git(["add", "math.ts"], repo);
+  await git(["commit", "-m", "add buggy math"], repo);
+  await Bun.write(
+    path.join(repo, "context.md"),
+    "# Contexto\nCorrige `add(a, b)` en `math.ts` para que retorne `a + b`.\nNo modifiques `README.md`, `context.md` ni crees archivos nuevos.\n",
+  );
+
+  const tWorker = Date.now();
+  const spawnedWorker = await svc.spawnAgent({
+    task: "Lee context.md y corrige únicamente la línea de retorno en math.ts.",
+    tier: "free",
+    mode: "worker",
+    timeout_sec: 120,
+    repo_path: repo,
+  });
+  let workerPolls = 1;
+  let workerRes = await svc.waitForAgentResult(spawnedWorker.job_id, 60, {
+    includeDiff: true,
+  });
+  while (workerRes.status === "running") {
+    workerPolls++;
+    workerRes = await svc.waitForAgentResult(spawnedWorker.job_id, 60, {
+      includeDiff: true,
+    });
+  }
+  const applied =
+    workerRes.status === "done" && workerRes.has_patch
+      ? await svc.applyAgentChanges(spawnedWorker.job_id)
+      : { applied: false, error: "sin parche o fallido" };
+
+  let verifiedAdd: number | null = null;
+  if (applied.applied) {
+    const mathUrl = path.join(repo, "math.ts").replace(/\\/g, "/");
+    const checkProc = Bun.spawn(
+      ["bun", "-e", `import { add } from "${mathUrl}"; console.log(add(2, 3));`],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [checkCode, checkOut] = await Promise.all([
+      checkProc.exited,
+      new Response(checkProc.stdout).text(),
+    ]);
+    if (checkCode === 0) {
+      const parsed = Number(checkOut.trim());
+      if (Number.isFinite(parsed)) verifiedAdd = parsed;
+    }
+  }
+
+  if (
+    workerRes.status !== "done" ||
+    !workerRes.has_patch ||
+    !workerRes.diff_preview ||
+    !applied.applied ||
+    verifiedAdd !== 5
+  ) {
+    exitCode = 1;
+  }
+
   const wtList = await git(["worktree", "list", "--porcelain"], repo);
   const worktrees = wtList.stdout
     .split(/\r?\n/)
@@ -143,6 +205,17 @@ try {
         permission_block: {
           ...permCheck,
           forbidden_created: forbiddenCreated,
+        },
+        worker_e2e: {
+          model: workerRes.model,
+          status: workerRes.status,
+          polls: workerPolls,
+          latency_ms: Date.now() - tWorker,
+          diff_stat: workerRes.diff_stat,
+          has_diff_preview: Boolean(workerRes.diff_preview),
+          applied: applied.applied,
+          verified_add: verifiedAdd,
+          ...(workerRes.stderr ? { stderr: workerRes.stderr } : {}),
         },
         worktree_count: worktrees.length,
         worktrees_porcelain: wtList.stdout.trim(),

@@ -5,6 +5,7 @@
       "mode": "subagent",
       "description": "Subagente de solo lectura dentro del worktree temporal.",
       "permission": {
+        "*": "deny",
         "read": {
           "*": "allow",
           "**/.env*": "deny",
@@ -13,19 +14,14 @@
         },
         "glob": "allow",
         "grep": "allow",
-        "write": "deny",
-        "edit": "deny",
-        "bash": "deny",
-        "shell": "deny",
-        "external_directory": "deny",
-        "question": "deny",
-        "subagent": "deny"
+        "list": "allow"
       }
     },
     "subagent-worker": {
       "mode": "subagent",
       "description": "Subagente con edición y shell restringidos al worktree temporal.",
       "permission": {
+        "*": "deny",
         "read": {
           "*": "allow",
           "**/.env*": "deny",
@@ -34,6 +30,7 @@
         },
         "glob": "allow",
         "grep": "allow",
+        "list": "allow",
         "write": "allow",
         "edit": "allow",
         "bash": {

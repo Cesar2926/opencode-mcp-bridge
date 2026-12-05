@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   BridgeService,
+  cleanupStalePatches,
   DEFAULT_TIER_MODELS,
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
@@ -908,5 +909,152 @@ describe("BridgeService & WorktreeManager", () => {
     await expect(svc.waitForAgentResult(fastJob.job_id, -1)).rejects.toThrow(/wait_sec/);
     await expect(svc.waitForAgentResult(fastJob.job_id, 61)).rejects.toThrow(/wait_sec/);
     await expect(svc.waitForAgentResult(fastJob.job_id, 1.5)).rejects.toThrow(/wait_sec/);
+  });
+
+  test("15. untracked seguros en worktree, exclusión de .env, include_diff y cleanupStalePatches", async () => {
+    const repo = await createTempRepo();
+    await Bun.write(path.join(repo, "app.ts"), "export const val = 1;\n");
+    await git(["add", "app.ts"], repo);
+    await git(["commit", "-m", "add app"], repo);
+
+    await fs.mkdir(path.join(repo, "specs", "feat"), { recursive: true });
+    await Bun.write(path.join(repo, "specs", "feat", "context.md"), "# Spec inicial\n");
+    await Bun.write(path.join(repo, ".env.local"), "SECRET=super-secret\n");
+
+    let sawContext = false;
+    let sawEnv = true;
+    const svc = new BridgeService(
+      new MockExecutor(async (input) => {
+        sawContext = await exists(path.join(input.worktreeDir, "specs", "feat", "context.md"));
+        sawEnv = await exists(path.join(input.worktreeDir, ".env.local"));
+        if (input.task === "edit-app") {
+          await Bun.write(path.join(input.worktreeDir, "app.ts"), "export const val = 2;\n");
+        } else {
+          await Bun.write(
+            path.join(input.worktreeDir, "specs", "feat", "context.md"),
+            "# Spec inicial\nActualizado\n",
+          );
+        }
+        return { stdout: "listo" };
+      }),
+    );
+
+    const j1 = await svc.spawnAgent({
+      task: "edit-app",
+      tier: "free",
+      mode: "worker",
+      repo_path: repo,
+    });
+    const r1 = await svc.waitForAgentResult(j1.job_id, 5, { includeDiff: true });
+    expect(r1.status).toBe("done");
+    expect(sawContext).toBe(true);
+    expect(sawEnv).toBe(false);
+    expect(r1.diff_preview).toContain("app.ts");
+    expect(r1.diff_preview).not.toContain("context.md");
+
+    const applied1 = await svc.applyAgentChanges(j1.job_id);
+    expect(applied1.applied).toBe(true);
+    expect(await Bun.file(path.join(repo, "app.ts")).text()).toBe("export const val = 2;\n");
+
+    // Modificar archivo que aún es untracked en repo debe aplicar limpio
+    const j2 = await svc.spawnAgent({
+      task: "edit-untracked",
+      tier: "free",
+      mode: "worker",
+      repo_path: repo,
+    });
+    const r2 = await svc.waitForAgentResult(j2.job_id, 5, { includeDiff: true });
+    expect(r2.status).toBe("done");
+    expect(r2.diff_preview).toContain("Actualizado");
+    const applied2 = await svc.applyAgentChanges(j2.job_id);
+    expect(applied2.applied).toBe(true);
+    expect(
+      await Bun.file(path.join(repo, "specs", "feat", "context.md")).text(),
+    ).toBe("# Spec inicial\nActualizado\n");
+
+    // Truncado de diff_preview > 8000 chars
+    const bigLine = "x".repeat(9000);
+    await Bun.write(path.join(repo, "big.txt"), "init\n");
+    await git(["add", "big.txt"], repo);
+    await git(["commit", "-m", "add big"], repo);
+    const svcBig = new BridgeService(
+      new MockExecutor(async (input) => {
+        await Bun.write(path.join(input.worktreeDir, "big.txt"), `${bigLine}\n`);
+        return { stdout: "big" };
+      }),
+    );
+    const jBig = await svcBig.spawnAgent({
+      task: "big-diff",
+      tier: "free",
+      mode: "worker",
+      repo_path: repo,
+    });
+    const rBig = await svcBig.waitForAgentResult(jBig.job_id, 5, { includeDiff: true });
+    expect(rBig.status).toBe("done");
+    expect(rBig.diff_preview?.length).toBe(8000);
+    expect(rBig.diff_preview?.endsWith("...")).toBe(true);
+
+    // cleanupStalePatches elimina solo parches antiguos
+    const patchDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-stale-patch-"));
+    tempDirs.push(patchDir);
+    const stalePatch = path.join(patchDir, "opencode-patch-stale-test.patch");
+    const keepOther = path.join(patchDir, "unrelated.txt");
+    await Bun.write(stalePatch, "diff");
+    await Bun.write(keepOther, "keep");
+    const cleaned = await cleanupStalePatches(0, patchDir, Date.now() + 1000);
+    expect(cleaned).toBe(1);
+    expect(await exists(stalePatch)).toBe(false);
+    expect(await exists(keepOther)).toBe(true);
+  });
+
+  test("16. auto-guardado selectivo en subagent_memory evita ruido de lecturas sueltas", async () => {
+    const repo = await createTempRepo();
+    const mem = new SubagentMemoryStore({ dbPath: ":memory:" });
+    try {
+      const svc = new BridgeService(
+        new MockExecutor(async (input) => {
+          if (input.task.includes("worker-con-diff")) {
+            await Bun.write(path.join(input.worktreeDir, "nuevo.txt"), "cambio\n");
+          }
+          return { stdout: "resumen-ok" };
+        }),
+        { memory: mem },
+      );
+
+      // 1. readonly sin context_topic NO guarda en memory.db
+      const jRead = await svc.spawnAgent({
+        task: "lectura-suelta",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+      });
+      await waitDone(svc, jRead.job_id);
+      expect(mem.search({ repoPath: repo })).toHaveLength(0);
+
+      // 2. readonly CON context_topic SÍ guarda <topic>:last
+      const jTopic = await svc.spawnAgent({
+        task: "lectura-tema",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        context_topic: "slice-1",
+      });
+      await waitDone(svc, jTopic.job_id);
+      const afterTopic = mem.search({ repoPath: repo });
+      expect(afterTopic).toHaveLength(1);
+      expect(afterTopic[0]?.topic).toBe("slice-1:last");
+
+      // 3. worker sin context_topic CON diffStat SÍ guarda
+      const jWorker = await svc.spawnAgent({
+        task: "worker-con-diff",
+        tier: "free",
+        mode: "worker",
+        repo_path: repo,
+      });
+      await waitDone(svc, jWorker.job_id);
+      expect(mem.search({ repoPath: repo })).toHaveLength(2);
+    } finally {
+      mem.close();
+    }
   });
 });

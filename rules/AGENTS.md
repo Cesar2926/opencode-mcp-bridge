@@ -20,8 +20,8 @@ El plugin opera por defecto en modo `auto` (`OPENCODE_BRIDGE_PROFILE=auto`, con 
 2. Flujo obligatorio: `spawn_opencode_agent` → sondear con `get_agent_result(job_id)` → revisar `diff_stat` y `stdout_summary` → `apply_agent_changes(job_id)`.
 3. **Pauta de sondeo (long-poll):** llama `get_agent_result(job_id, wait_sec: 30)` (hasta `60`) en lugar de sondear en bucle rápido para ahorrar turnos y contexto.
 4. Si necesitas ver costos, cascadas activas o cooldowns en curso, consulta `get_model_matrix` (usa `refresh: true` solo si cambiaste modelos o suscripción).
-5. Usa `subagent_memory` (`save` / `search` / `clear`) para compartir decisiones tácticas entre subagentes del mismo repo sin gastar tokens MCP dentro de ellos; pasa `context_topic` en `spawn_opencode_agent` si quieres priorizar un tema.
-6. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.
+5. Usa `subagent_memory` (`save` / `search` / `clear`) para compartir decisiones tácticas entre subagentes del mismo repo sin gastar tokens MCP dentro de ellos; pasa `context_topic` en `spawn_opencode_agent` si quieres priorizar un tema (el auto-guardado corre solo cuando hay `context_topic` o cuando un `worker` genera cambios reales).
+6. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y `diff_preview` (`get_agent_result(job_id, wait_sec: 30, include_diff: true)`) y confirmar que el resultado coincide con lo pedido.
 
 ## Frontera con `/swarm` y `/teamwork`
 - **Fan-out independiente** (varios archivos o módulos sin debate entre agentes): usa `opencode-mcp-bridge` directo en paralelo (con `wait_sec: 30`) o `run_workflow`; no envuelvas OpenCode dentro de workers de `/swarm` solo para sondear.

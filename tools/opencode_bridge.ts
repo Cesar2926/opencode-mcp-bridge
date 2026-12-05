@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   BridgeService,
+  cleanupStalePatches,
   resolveRepo,
   resolveTierModels,
 } from "./lib/bridge_core.ts";
@@ -14,6 +15,7 @@ const catalog = new ModelCatalogManager();
 void catalog.getSnapshot().catch((e) => {
   console.error("[opencode-mcp-bridge] catalog init:", e);
 });
+void cleanupStalePatches().catch(() => {});
 
 const memory = new SubagentMemoryStore();
 const service = new BridgeService(createDefaultExecutor(), { catalog, memory });
@@ -65,15 +67,20 @@ server.registerTool(
   "get_agent_result",
   {
     description:
-      "Consulta el estado, salida resumida (<=4000 chars) y diff --stat de un job de OpenCode; admite long-poll con wait_sec (0..60) para ahorrar turnos.",
+      "Consulta el estado, salida resumida (<=4000 chars) y diff --stat de un job de OpenCode; admite long-poll con wait_sec (0..60) e include_diff (diff_preview <= 8000 chars).",
     inputSchema: {
       job_id: z.string().min(1),
       wait_sec: z.number().int().min(0).max(60).optional(),
+      include_diff: z.boolean().optional(),
     },
   },
-  async ({ job_id, wait_sec }) => {
+  async ({ job_id, wait_sec, include_diff }) => {
     try {
-      return ok(await service.waitForAgentResult(job_id, wait_sec));
+      return ok(
+        await service.waitForAgentResult(job_id, wait_sec, {
+          includeDiff: include_diff,
+        }),
+      );
     } catch (err) {
       return fail(err);
     }
