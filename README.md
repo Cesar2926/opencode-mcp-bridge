@@ -62,6 +62,7 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 | `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`), `repo_path?` | Crea un `git worktree` temporal y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
 | `get_agent_result` | `job_id` | Devuelve `status`, `model`, `stdout_summary` (≤4000 chars), `diff_stat`, `has_patch` y `applied`. |
 | `apply_agent_changes` | `job_id` | Valida con `git apply --check`, aplica el parche sobre el repo del job y elimina el `.patch` temporal. |
+| `get_model_matrix` | `refresh?` (`boolean`) | Devuelve cascadas eficientes por perfil, variables generadas, cooldowns activos y la matriz de decisión. |
 
 ## Variables de entorno opcionales
 
@@ -69,6 +70,8 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 | :--- | :--- |
 | `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free` vía CLI oficial `opencode run --standalone`, sin requerir Go) o `"go"` (activa `opencode-go/*` vía CLI oficial en `fast` y `reasoning`, manteniendo `tier: "free"` operativo). |
 | `OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS` | Límite máximo de subagentes CLI ejecutándose en paralelo (entero `>= 1`, por defecto `3`). |
+| `OPENCODE_BRIDGE_CATALOG_TTL_HOURS` | Intervalo de refresco automático del catálogo local (horas, por defecto `6`). |
+| `OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR` | `1` / `true` para incluir modelos `*-contributor*` en la selección automática (excluidos por defecto). |
 | `REPO_PATH` | Repositorio destino por defecto cuando no se envía `repo_path`. |
 | `OPENCODE_API_KEY` | Token opcional si no usas credenciales guardadas en `opencode auth`. |
 | `OPENCODE_BRIDGE_FREE_MODELS` | Lista CSV ordenada de modelos para el tier `free` (prioridad sobre el perfil). |
@@ -87,9 +90,12 @@ Cuando actives o renueves tu suscripción de **OpenCode Go** en `opencode auth`,
    }
    ```
 
-## Verificación
+## Verificación y catálogo de modelos
+
+El servidor refresca de forma perezosa (TTL 6 h) la lista local de `opencode models` cruzada con `models.opencode.ai` (y fallback heurístico sin red), escribiendo `.cache/catalog.json`, `.cache/models.env` y `.cache/model-matrix.md` (o bajo `$PLUGIN_DATA` si está definido). Los overrides `OPENCODE_BRIDGE_*_MODELS` siempre tienen prioridad sobre el catálogo generado.
 
 ```bash
+bun run sync-models
 bun run typecheck
 bun test
 bun run smoke

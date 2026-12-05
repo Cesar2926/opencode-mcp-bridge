@@ -68,23 +68,37 @@ const TIER_ENV_KEYS: Record<Tier, string> = {
 const MAX_STDOUT_CHARS = 4000;
 const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
 
-export function resolveTierModels(
+export function resolveModelProfile(
   env: Record<string, string | undefined> = process.env,
-): Record<Tier, string[]> {
+): ModelProfile {
   const rawProfile = env.OPENCODE_BRIDGE_PROFILE?.trim().toLowerCase() || "free";
   if (rawProfile !== "free" && rawProfile !== "go") {
     throw new Error(
       `OPENCODE_BRIDGE_PROFILE inválido: "${rawProfile}". Valores permitidos: "free" o "go".`,
     );
   }
-  const base = rawProfile === "go" ? GO_TIER_MODELS : FREE_TIER_MODELS;
+  return rawProfile;
+}
+
+export function resolveTierModels(
+  env: Record<string, string | undefined> = process.env,
+  cachedTiers?: Partial<Record<Tier, readonly string[]>>,
+): Record<Tier, string[]> {
+  const profile = resolveModelProfile(env);
+  const base = profile === "go" ? GO_TIER_MODELS : FREE_TIER_MODELS;
   const result = {} as Record<Tier, string[]>;
   for (const tier of ["free", "fast", "reasoning"] as const) {
     const raw = env[TIER_ENV_KEYS[tier]];
     const parsed = raw
       ? raw.split(",").map((s) => s.trim()).filter(Boolean)
       : [];
-    result[tier] = parsed.length > 0 ? parsed : [...base[tier]];
+    const cached = cachedTiers?.[tier];
+    result[tier] =
+      parsed.length > 0
+        ? parsed
+        : cached && cached.length > 0
+          ? [...cached]
+          : [...base[tier]];
   }
   return result;
 }
@@ -152,6 +166,18 @@ export class TierCircuitBreaker {
 
   markRateLimited(model: string): void {
     this.cooldowns.set(model, this.now() + this.cooldownMs);
+  }
+
+  getCooldowns(): Record<string, number> {
+    const current = this.now();
+    const active: Record<string, number> = {};
+    for (const [model, until] of this.cooldowns.entries()) {
+      const remainingSec = Math.ceil((until - current) / 1000);
+      if (remainingSec > 0) {
+        active[model] = remainingSec;
+      }
+    }
+    return active;
   }
 }
 
@@ -288,12 +314,18 @@ export interface SpawnInput {
   repo_path?: string;
 }
 
+export interface CatalogProvider {
+  getCachedTiersSync(profile: ModelProfile): Record<Tier, string[]> | undefined;
+  maybeRefreshInBackground(): void;
+}
+
 export class BridgeService {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly env: Record<string, string | undefined>;
   private readonly now: () => number;
   private readonly breaker: TierCircuitBreaker;
   private readonly maxConcurrent: number;
+  private readonly catalog?: CatalogProvider;
   private activeJobs = 0;
   private readonly waitQueue: Array<() => void> = [];
 
@@ -303,15 +335,21 @@ export class BridgeService {
       env?: Record<string, string | undefined>;
       now?: () => number;
       maxConcurrent?: number;
+      catalog?: CatalogProvider;
     },
   ) {
     this.env = opts?.env ?? process.env;
     this.now = opts?.now ?? Date.now;
     this.breaker = new TierCircuitBreaker(this.now);
+    this.catalog = opts?.catalog;
     const parsedMax = Number(this.env.OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS);
     this.maxConcurrent =
       opts?.maxConcurrent ??
       (Number.isInteger(parsedMax) && parsedMax >= 1 ? parsedMax : 3);
+  }
+
+  getCooldowns(): Record<string, number> {
+    return this.breaker.getCooldowns();
   }
 
   private acquireSlot(): Promise<void> {
@@ -388,7 +426,10 @@ export class BridgeService {
       const created = await createWorktree(job.repoPath, jobId);
       worktreeDir = created.worktreeDir;
       const baseRef = created.baseRef;
-      const models = resolveTierModels(this.env)[job.tier];
+      const profile = resolveModelProfile(this.env);
+      const cachedTiers = this.catalog?.getCachedTiersSync(profile);
+      this.catalog?.maybeRefreshInBackground();
+      const models = resolveTierModels(this.env, cachedTiers)[job.tier];
 
       for (let i = 0; i < models.length; i++) {
         const model = this.breaker.pickAvailable(models);

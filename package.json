@@ -6,7 +6,8 @@
     "start": "bun run tools/opencode_bridge.ts",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
-    "smoke": "bun run scripts/smoke_tiers.ts"
+    "smoke": "bun run scripts/smoke_tiers.ts",
+    "sync-models": "bun run scripts/sync_models.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

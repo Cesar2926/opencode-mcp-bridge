@@ -16,6 +16,11 @@ import {
   type SessionRunOutput,
 } from "../tools/lib/bridge_core.ts";
 import { parseCliNdjson } from "../tools/lib/cli_executor.ts";
+import {
+  classifyModels,
+  computeActiveMultiplier,
+  ModelCatalogManager,
+} from "../tools/lib/model_catalog.ts";
 
 class MockExecutor implements SessionExecutor {
   calls: SessionRunInput[] = [];
@@ -355,7 +360,7 @@ describe("BridgeService & WorktreeManager", () => {
     ).toThrow(/OPENCODE_BRIDGE_PROFILE/);
   });
 
-  test("7. handshake MCP stdio sin REPO_PATH lista exactamente las 3 herramientas", async () => {
+  test("7. handshake MCP stdio sin REPO_PATH lista exactamente las 4 herramientas", async () => {
     const cleanEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (k !== "REPO_PATH" && v !== undefined) {
@@ -377,6 +382,7 @@ describe("BridgeService & WorktreeManager", () => {
       expect(tools.map((t) => t.name).sort()).toEqual([
         "apply_agent_changes",
         "get_agent_result",
+        "get_model_matrix",
         "spawn_opencode_agent",
       ]);
     } finally {
@@ -441,5 +447,194 @@ describe("BridgeService & WorktreeManager", () => {
       .split(/\r?\n/)
       .filter((line) => line.startsWith("worktree "));
     expect(worktreeLines).toHaveLength(1);
+  });
+
+  test("10. classifyModels, computeActiveMultiplier y precedencia de resolveTierModels", () => {
+    const multipliers = [
+      {
+        factor: 2,
+        when: {
+          utc_days: { in: ["mon", "tue", "wed", "thu", "fri"] },
+          any: [
+            { all: [{ utc_hours: { gte: "01:00" } }, { utc_hours: { lt: "04:00" } }] },
+          ],
+        },
+      },
+    ];
+    expect(computeActiveMultiplier(multipliers, new Date("2026-12-07T02:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(multipliers, new Date("2026-12-07T15:00:00Z"))).toBe(1);
+
+    const local = [
+      "opencode/deepseek-v4.1-flash-free",
+      "opencode/hy4-flash-free",
+      "opencode/old-deprecated-free",
+      "opencode-go/iceman-contributor-free",
+      "opencode-go/hy4-flash",
+      "opencode-go/mimo-v2.6-flash",
+      "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/mimo-v2.6-pro",
+      "opencode-go/gemini-4-argon",
+      "opencode-go/no-tools",
+      "mistral/mistral-large",
+    ];
+    const remote = {
+      opencode: {
+        models: {
+          "deepseek-v4.1-flash-free": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+          },
+          "hy4-flash-free": {
+            status: "active",
+            limit: { context: 1049000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+          },
+          "old-deprecated-free": {
+            status: "deprecated",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+          },
+        },
+      },
+      "opencode-go": {
+        models: {
+          "iceman-contributor-free": {
+            status: "active",
+            limit: { context: 262000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+          },
+          "hy4-flash": {
+            status: "active",
+            limit: { context: 1049000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.07 }, output: { price: 0.28 } } },
+          },
+          "mimo-v2.6-flash": {
+            status: "active",
+            limit: { context: 1049000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.14 }, output: { price: 0.28 } } },
+          },
+          "deepseek-v4.1-flash": {
+            status: "active",
+            limit: { context: 1000000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: {
+              text: { input: { price: 0.15 }, output: { price: 0.6 } },
+              multipliers,
+            },
+          },
+          "mimo-v2.6-pro": {
+            status: "active",
+            limit: { context: 1049000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.435 }, output: { price: 0.87 } } },
+          },
+          "gemini-4-argon": {
+            status: "active",
+            limit: { context: 1049000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 4 }, output: { price: 20 } } },
+          },
+          "no-tools": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: false }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.2 } } },
+          },
+        },
+      },
+    };
+
+    const peak = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T02:00:00Z"),
+      profile: "go",
+    });
+    const peakIds = peak.models.map((m) => m.model);
+    expect(peakIds).not.toContain("opencode/old-deprecated-free");
+    expect(peakIds).not.toContain("opencode-go/no-tools");
+    expect(peakIds).not.toContain("opencode-go/iceman-contributor-free");
+    expect(peakIds).not.toContain("mistral/mistral-large");
+    expect(peak.tiers.go.fast[0]).toBe("opencode-go/hy4-flash");
+    expect(peak.tiers.go.fast[1]).toBe("opencode-go/mimo-v2.6-flash");
+    expect(peak.tiers.go.fast).not.toContain("opencode-go/gemini-4-argon");
+    expect(peak.tiers.go.reasoning).toContain("opencode-go/mimo-v2.6-pro");
+    expect(peak.tiers.go.reasoning).not.toContain("opencode-go/gemini-4-argon");
+
+    const withContrib = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      allowContributor: true,
+      profile: "go",
+    });
+    expect(withContrib.models.map((m) => m.model)).toContain(
+      "opencode-go/iceman-contributor-free",
+    );
+
+    const heuristic = classifyModels(local, null, { profile: "free" });
+    expect(heuristic.tiers.free.free.length).toBeGreaterThan(0);
+    expect(heuristic.models.every((m) => m.source === "heuristic")).toBe(true);
+
+    // Precedencia: env CSV > caché > defaults embebidos
+    const cachedTiers = {
+      free: ["cached/free-1"],
+      fast: ["cached/fast-1"],
+      reasoning: ["cached/reason-1"],
+    };
+    const fromCache = resolveTierModels({}, cachedTiers);
+    expect(fromCache.free).toEqual(["cached/free-1"]);
+    const envWins = resolveTierModels(
+      { OPENCODE_BRIDGE_FREE_MODELS: "env/free-1" },
+      cachedTiers,
+    );
+    expect(envWins.free).toEqual(["env/free-1"]);
+    expect(envWins.fast).toEqual(["cached/fast-1"]);
+  });
+
+  test("11. ModelCatalogManager persiste caché en disco, respeta TTL y refresca bajo demanda", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-cat-test-"));
+    tempDirs.push(cacheDir);
+    let clock = 1_700_000_000_000;
+    let fetchCalls = 0;
+
+    const mgr = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock,
+      env: { OPENCODE_BRIDGE_CATALOG_TTL_HOURS: "6" },
+      listLocalModels: async () => [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/hy4-flash-free",
+      ],
+      fetchRemoteCatalog: async () => {
+        fetchCalls++;
+        return null;
+      },
+    });
+
+    const snap1 = await mgr.getSnapshot();
+    expect(fetchCalls).toBe(1);
+    expect(snap1.source).toBe("opencode+heuristic");
+    const paths = mgr.getCachePaths();
+    expect(await exists(paths.catalogJson)).toBe(true);
+    expect(await exists(paths.modelsEnv)).toBe(true);
+    expect(await exists(paths.matrixMd)).toBe(true);
+    const envText = await Bun.file(paths.modelsEnv).text();
+    expect(envText).toContain("OPENCODE_BRIDGE_FREE_MODELS=");
+
+    // Dentro del TTL no re-consulta fetchRemoteCatalog
+    clock += 3_600_000;
+    const snap2 = await mgr.getSnapshot();
+    expect(fetchCalls).toBe(1);
+    expect(snap2.updatedAt).toBe(snap1.updatedAt);
+
+    // Con refresh: true actualiza caché y timestamp
+    clock += 60_000;
+    const snap3 = await mgr.getSnapshot({ refresh: true });
+    expect(fetchCalls).toBe(2);
+    expect(snap3.updatedAt).not.toBe(snap1.updatedAt);
   });
 });

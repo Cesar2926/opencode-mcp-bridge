@@ -19,4 +19,5 @@ Todos los tiers operan por defecto con el perfil `free` (sin requerir OpenCode G
 1. Pasa siempre `repo_path` con la ruta absoluta de la raíz del workspace actual al llamar a `spawn_opencode_agent`.
 2. Flujo obligatorio: `spawn_opencode_agent` → sondear con `get_agent_result(job_id)` → revisar `diff_stat` y `stdout_summary` → `apply_agent_changes(job_id)`.
 3. **Pauta de sondeo:** espera ~10–15 s entre llamadas a `get_agent_result(job_id)` (o aprovecha el intervalo para trabajo independiente en paralelo) en lugar de sondear en bucle rápido.
-4. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.
+4. Si necesitas ver costos, cascadas activas o cooldowns en curso, consulta `get_model_matrix` (usa `refresh: true` solo si cambiaste modelos o suscripción).
+5. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.

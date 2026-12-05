@@ -1,10 +1,19 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { BridgeService } from "./lib/bridge_core.ts";
+import {
+  BridgeService,
+  resolveTierModels,
+} from "./lib/bridge_core.ts";
 import { createDefaultExecutor } from "./lib/cli_executor.ts";
+import { ModelCatalogManager } from "./lib/model_catalog.ts";
 
-const service = new BridgeService(createDefaultExecutor());
+const catalog = new ModelCatalogManager();
+void catalog.getSnapshot().catch((e) => {
+  console.error("[opencode-mcp-bridge] catalog init:", e);
+});
+
+const service = new BridgeService(createDefaultExecutor(), { catalog });
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",
@@ -77,6 +86,34 @@ server.registerTool(
   async ({ job_id }) => {
     try {
       return ok(await service.applyAgentChanges(job_id));
+    } catch (err) {
+      return fail(err);
+    }
+  },
+);
+
+server.registerTool(
+  "get_model_matrix",
+  {
+    description:
+      "Devuelve la matriz de selección eficiente de tokens, cascadas activas por tier, variables generadas y cooldowns en curso.",
+    inputSchema: {
+      refresh: z.boolean().optional(),
+    },
+  },
+  async ({ refresh }) => {
+    try {
+      const snap = await catalog.getSnapshot({ refresh });
+      return ok({
+        profile: snap.profile,
+        updated_at: snap.updatedAt,
+        source: snap.source,
+        env_vars: snap.envVars,
+        tiers: resolveTierModels(process.env, snap.tiers[snap.profile]),
+        cooldowns: service.getCooldowns(),
+        cache_files: catalog.getCachePaths(),
+        matrix_markdown: snap.matrixMarkdown,
+      });
     } catch (err) {
       return fail(err);
     }

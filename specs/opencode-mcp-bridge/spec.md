@@ -13,9 +13,10 @@ Plugin compartible de Antigravity con servidor MCP (`stdio`, Bun/TypeScript) par
   - Semáforo FIFO `OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS` (default `3`) en `BridgeService`.
   - Verificación real en `smoke`: 3 tiers, 2 jobs paralelos y bloqueo efectivo de escritura en `readonly`.
 
-- **C2 — Catálogo dinámico periódico, variables generadas y matriz de decisión (Pendiente):**
+- **C2 — Catálogo dinámico periódico, variables generadas y matriz de decisión (Done):**
   - `tools/lib/model_catalog.ts`: cruce `opencode models` × `models.opencode.ai` (fallback heurístico), TTL 6 h, filtro por costo/multiplicador pico UTC, generación de `.cache/models.env`, `.cache/model-matrix.md` y `.cache/catalog.json`.
-  - Herramienta MCP `get_model_matrix(refresh?)` y script `bun run sync-models`.
+  - Precedencia en `resolveTierModels()`: env CSV > caché generado > defaults embebidos.
+  - 4.ª herramienta MCP `get_model_matrix(refresh?)` y script `bun run sync-models`.
 
 ## Diferido
 
