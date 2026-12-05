@@ -9,7 +9,7 @@ Usa las herramientas de `opencode-mcp-bridge` para delegar tareas acotadas en wo
 - Cambios pequeños o triviales (<~20 líneas en un solo archivo).
 
 ## Selección de tier y modo en OpenCode
-Todos los tiers operan por defecto con el perfil `free` (sin requerir OpenCode Go) y escalan automáticamente a `opencode-go/*` cuando `OPENCODE_BRIDGE_PROFILE=go`:
+El plugin opera por defecto en modo `auto` (`OPENCODE_BRIDGE_PROFILE=auto`, con override opcional `free` o `go`): detecta automáticamente si la máquina solo tiene acceso `free` (`opencode/*-free`) o `free+go` (`opencode-go/*`), genera las variables en `.cache/models.env` y construye la tabla automática en `.cache/model-matrix.md`. Si en tiempo de ejecución un modelo `opencode-go/*` falla con `401`/`403` de suscripción, degrada en caliente a `free` dentro del mismo job:
 - `tier: "free"`, `mode: "readonly"`: lectura, resúmenes de módulos y análisis de código sin mutar archivos.
 - `tier: "free"` o `"fast"`, `mode: "worker"`: ediciones mecánicas acotadas respaldadas por tests automáticos.
 - `tier: "fast"`, `mode: "worker"`: implementación acotada dentro de un slice vertical con verificación.

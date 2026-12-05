@@ -110,11 +110,14 @@ server.registerTool(
     try {
       const snap = await catalog.getSnapshot({ refresh });
       return ok({
+        access_mode: snap.accessMode,
         profile: snap.profile,
+        profile_source: snap.profileSource,
+        go_detection: snap.goDetection,
         updated_at: snap.updatedAt,
         source: snap.source,
         env_vars: snap.envVars,
-        tiers: resolveTierModels(process.env, snap.tiers[snap.profile]),
+        tiers: resolveTierModels(process.env, snap.tiers[snap.profile], snap.profile),
         cooldowns: service.getCooldowns(),
         cache_files: catalog.getCachePaths(),
         matrix_markdown: snap.matrixMarkdown,

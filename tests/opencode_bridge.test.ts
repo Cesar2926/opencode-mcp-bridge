@@ -715,4 +715,158 @@ describe("BridgeService & WorktreeManager", () => {
       mem.close();
     }
   });
+
+  test("13. autodetección free vs free+go, override por env y degradación en caliente ante 401/403", async () => {
+    // 1. Sin modelos opencode-go -> accessMode: free, profile: free, probeCalls === 0
+    const cacheDir1 = await fs.mkdtemp(path.join(os.tmpdir(), "oc-auto-1-"));
+    tempDirs.push(cacheDir1);
+    let probeCalls1 = 0;
+    const mgrNoGo = new ModelCatalogManager({
+      cacheDir: cacheDir1,
+      env: {},
+      listLocalModels: async () => ["opencode/deepseek-v4.1-flash-free"],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async () => {
+        probeCalls1++;
+        return { ok: true, reason: "ok" };
+      },
+    });
+    const snap1 = await mgrNoGo.getSnapshot();
+    expect(probeCalls1).toBe(0);
+    expect(snap1.accessMode).toBe("free");
+    expect(snap1.profile).toBe("free");
+    expect(snap1.profileSource).toBe("auto");
+
+    // 2. Con modelos opencode-go + sonda 401 Invalid credential -> accessMode: free
+    const cacheDir2 = await fs.mkdtemp(path.join(os.tmpdir(), "oc-auto-2-"));
+    tempDirs.push(cacheDir2);
+    const mgrGoDenied = new ModelCatalogManager({
+      cacheDir: cacheDir2,
+      env: {},
+      listLocalModels: async () => [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/hy4-flash",
+      ],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async () => ({
+        ok: false,
+        reason: "401 Invalid credential",
+      }),
+    });
+    const snap2 = await mgrGoDenied.getSnapshot();
+    expect(snap2.accessMode).toBe("free");
+    expect(snap2.profile).toBe("free");
+    expect(snap2.goDetection.checked).toBe(true);
+    expect(snap2.goDetection.available).toBe(false);
+    const envText2 = await Bun.file(mgrGoDenied.getCachePaths().modelsEnv).text();
+    expect(envText2).toContain("OPENCODE_BRIDGE_DETECTED_ACCESS=free");
+    expect(envText2).toContain("OPENCODE_BRIDGE_ACTIVE_PROFILE=free");
+
+    // 3. Con modelos opencode-go + sonda { ok: true } -> accessMode: free+go
+    const cacheDir3 = await fs.mkdtemp(path.join(os.tmpdir(), "oc-auto-3-"));
+    tempDirs.push(cacheDir3);
+    const mgrGoOk = new ModelCatalogManager({
+      cacheDir: cacheDir3,
+      env: {},
+      listLocalModels: async () => [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/hy4-flash",
+      ],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async () => ({ ok: true, reason: "ok" }),
+    });
+    const snap3 = await mgrGoOk.getSnapshot();
+    expect(snap3.accessMode).toBe("free+go");
+    expect(snap3.profile).toBe("go");
+    expect(snap3.envVars.OPENCODE_BRIDGE_FAST_MODELS).toContain("opencode-go/");
+
+    // 4. Con modelos opencode-go + sonda { ok: true, rateLimited: true } -> accessMode: free+go
+    const cacheDir4 = await fs.mkdtemp(path.join(os.tmpdir(), "oc-auto-4-"));
+    tempDirs.push(cacheDir4);
+    const mgrGoRate = new ModelCatalogManager({
+      cacheDir: cacheDir4,
+      env: {},
+      listLocalModels: async () => [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/hy4-flash",
+      ],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async () => ({
+        ok: true,
+        rateLimited: true,
+        reason: "rate_limited_but_authenticated",
+      }),
+    });
+    const snap4 = await mgrGoRate.getSnapshot();
+    expect(snap4.accessMode).toBe("free+go");
+    expect(snap4.profile).toBe("go");
+
+    // 5. Overrides explícitos OPENCODE_BRIDGE_PROFILE=free y =go -> sin sonda
+    const cacheDir5 = await fs.mkdtemp(path.join(os.tmpdir(), "oc-auto-5-"));
+    tempDirs.push(cacheDir5);
+    let probeCalls5 = 0;
+    const mgrEnvFree = new ModelCatalogManager({
+      cacheDir: cacheDir5,
+      env: { OPENCODE_BRIDGE_PROFILE: "free" },
+      listLocalModels: async () => [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/hy4-flash",
+      ],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async () => {
+        probeCalls5++;
+        return { ok: true, reason: "ok" };
+      },
+    });
+    const snap5Free = await mgrEnvFree.getSnapshot();
+    expect(probeCalls5).toBe(0);
+    expect(snap5Free.profile).toBe("free");
+    expect(snap5Free.profileSource).toBe("env");
+
+    const mgrEnvGo = new ModelCatalogManager({
+      cacheDir: cacheDir5,
+      env: { OPENCODE_BRIDGE_PROFILE: "go" },
+      listLocalModels: async () => ["opencode/deepseek-v4.1-flash-free"],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async () => {
+        probeCalls5++;
+        return { ok: false, reason: "should_not_run" };
+      },
+    });
+    const snap5Go = await mgrEnvGo.getSnapshot();
+    expect(probeCalls5).toBe(0);
+    expect(snap5Go.profile).toBe("go");
+    expect(snap5Go.accessMode).toBe("free+go");
+    expect(snap5Go.profileSource).toBe("env");
+
+    // 6. Degradación en caliente en BridgeService ante 403 provider.auth
+    const repo = await createTempRepo();
+    const triedModels: string[] = [];
+    const exec = new MockExecutor((input) => {
+      triedModels.push(input.model);
+      if (input.model.startsWith("opencode-go/")) {
+        return {
+          stdout: "",
+          stderr: "403 provider.auth: An active OpenCode Go subscription is required",
+        };
+      }
+      return { stdout: "ok-free-fallback" };
+    });
+    const svc = new BridgeService(exec, {
+      env: {},
+      catalog: mgrGoOk,
+    });
+    const job = await svc.spawnAgent({
+      task: "probar degradación a free",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const res = await waitDone(svc, job.job_id);
+    expect(res.status).toBe("done");
+    expect(res.model).toStartWith("opencode/");
+    expect(res.model).toEndWith("-free");
+    expect(triedModels[0]).toStartWith("opencode-go/");
+    expect(mgrGoOk.getEffectiveProfileSync()).toBe("free");
+  });
 });

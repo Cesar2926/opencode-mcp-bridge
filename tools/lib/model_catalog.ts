@@ -2,12 +2,28 @@ import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  detectRateLimit,
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
-  resolveModelProfile,
+  resolveProfileConfig,
+  type AccessMode,
   type ModelProfile,
   type Tier,
 } from "./bridge_core.ts";
+import { parseCliNdjson } from "./cli_executor.ts";
+
+export interface GoProbeResult {
+  ok: boolean;
+  rateLimited?: boolean;
+  reason: string;
+}
+
+export interface GoDetectionInfo {
+  checked: boolean;
+  available: boolean;
+  probeModel?: string;
+  reason: string;
+}
 
 export interface CatalogModelEntry {
   model: string;
@@ -30,12 +46,17 @@ export interface CatalogSnapshot {
   ttlHours: number;
   source: "opencode+remote" | "opencode+heuristic" | "defaults+remote" | "defaults+heuristic";
   profile: ModelProfile;
+  accessMode: AccessMode;
+  profileSource: "auto" | "env";
+  goDetection: GoDetectionInfo;
   models: CatalogModelEntry[];
   tiers: {
     free: Record<Tier, string[]>;
     go: Record<Tier, string[]>;
   };
   envVars: {
+    OPENCODE_BRIDGE_DETECTED_ACCESS: AccessMode;
+    OPENCODE_BRIDGE_ACTIVE_PROFILE: ModelProfile;
     OPENCODE_BRIDGE_FREE_MODELS: string;
     OPENCODE_BRIDGE_FAST_MODELS: string;
     OPENCODE_BRIDGE_REASONING_MODELS: string;
@@ -149,10 +170,39 @@ function freeFastRank(id: string): number {
   return 2;
 }
 
+function buildEnvVars(
+  profile: ModelProfile,
+  accessMode: AccessMode,
+  active: Record<Tier, string[]>,
+): CatalogSnapshot["envVars"] {
+  return {
+    OPENCODE_BRIDGE_DETECTED_ACCESS: accessMode,
+    OPENCODE_BRIDGE_ACTIVE_PROFILE: profile,
+    OPENCODE_BRIDGE_FREE_MODELS: active.free.join(","),
+    OPENCODE_BRIDGE_FAST_MODELS: active.fast.join(","),
+    OPENCODE_BRIDGE_REASONING_MODELS: active.reasoning.join(","),
+  };
+}
+
+function assignedTierForModel(
+  model: string,
+  active: Record<Tier, string[]>,
+): string {
+  const roles: Tier[] = [];
+  if (active.free.includes(model)) roles.push("free");
+  if (active.fast.includes(model)) roles.push("fast");
+  if (active.reasoning.includes(model)) roles.push("reasoning");
+  return roles.length > 0 ? roles.map((r) => `\`${r}\``).join(", ") : "reserva";
+}
+
 function formatMatrixMarkdown(
   profile: ModelProfile,
+  accessMode: AccessMode,
+  profileSource: "auto" | "env",
+  goDetection: GoDetectionInfo,
   tiers: { free: Record<Tier, string[]>; go: Record<Tier, string[]> },
   byModel: Map<string, CatalogModelEntry>,
+  entries: readonly CatalogModelEntry[],
   updatedAt: string,
 ): string {
   const active = tiers[profile];
@@ -169,20 +219,40 @@ function formatMatrixMarkdown(
       })
       .join(" → ");
 
+  const activeGoSet = new Set([...active.fast, ...active.reasoning]);
+  const visibleEntries = entries
+    .filter((e) => {
+      if (e.provider === "opencode") return true;
+      return accessMode === "free+go" && activeGoSet.has(e.model);
+    })
+    .sort((a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK);
+
+  const tableRows = visibleEntries.map((e) => {
+    const price = e.inputPrice === 0 && e.outputPrice === 0
+      ? "$0 / $0"
+      : `$${e.inputPrice} / $${e.outputPrice}`;
+    const eff = e.effectiveCost === 0 ? "$0" : `$${e.effectiveCost.toFixed(2)}`;
+    return `| \`${e.model}\` | \`${e.provider}\` | ${price} | ${e.contextK}k | ${e.activeMultiplier}x | ${eff} | ${assignedTierForModel(e.model, active)} |`;
+  });
+
+  const probeNote = goDetection.probeModel
+    ? `${goDetection.reason} (${goDetection.probeModel})`
+    : goDetection.reason;
+
   return [
-    `# Matriz de selección OpenCode (perfil activo: \`${profile}\`)`,
+    `# Matriz de selección OpenCode (acceso: \`${accessMode}\` | perfil activo: \`${profile}\` [${profileSource}])`,
     ``,
-    `Actualizado: \`${updatedAt}\``,
+    `Actualizado: \`${updatedAt}\` | Sonda Go: \`${probeNote}\``,
     ``,
-    `## Nivel A — Antigravity vs OpenCode (ahorro de tokens)`,
-    `| Tarea | Destino recomendado | Motivo |`,
+    `## Nivel A — Flujo por tiers (Antigravity vs OpenCode)`,
+    `| Tarea | Responsable / Tier | Motivo |`,
     `| :--- | :--- | :--- |`,
-    `| Cambio <~20 líneas en 1 archivo | Directo en Antigravity | Evita overhead de worktree y prompt inicial |`,
-    `| Lectura, resumen o revisión media | OpenCode \`free\` + \`readonly\` | Costo $0 en cuota Antigravity; salida ≤4000 chars |`,
-    `| Ediciones mecánicas / tests con verificación | OpenCode \`free\` o \`fast\` + \`worker\` | Descarga generación de código fuera de Antigravity |`,
-    `| Implementación acotada de un slice | OpenCode \`fast\` + \`worker\` | Prioriza modelos económicos sin recargo 2x |`,
-    `| Debugging no trivial / fallo tras \`fast\` | OpenCode \`reasoning\` | Razonamiento económico antes de escalar a Hydrogen/Argon |`,
-    `| Arquitectura, seguridad, auth, migraciones | Directo en Hydrogen / Argon | Evita retrabajo costoso |`,
+    `| Arquitectura, specs, contratos y \`context.md\` | \`arquitecto\` (\`pro\` / Argon) | Razonamiento profundo; cero edición de código |`,
+    `| Revisión sensible o 2.ª pasada de hallazgos | \`revisor\` (\`pro\` / Argon) | Seguridad, auth, datos y verificación crítica |`,
+    `| Implementación de slices y tests | \`codificador\` (\`inherit\` / Hydrogen) o OpenCode \`fast\`+\`worker\` | Código acotado con verificación |`,
+    `| Exploración iterativa del código | \`explorador\` (\`flash\`) + \`codegraph\`/\`graphify\` | Búsqueda barata solo lectura |`,
+    `| Lectura de volumen, resúmenes y 1.ª pasada media | OpenCode \`free\` + \`readonly\` | Costo $0 en cuota Antigravity; salida ≤4000 chars |`,
+    `| Debugging no trivial tras fallo de \`fast\` | OpenCode \`reasoning\` | Razonamiento económico antes de escalar a Argon |`,
     ``,
     `## Nivel B — Cascadas activas (top por eficiencia)`,
     `| Tier | Orden de cascada (perfil \`${profile}\`) |`,
@@ -190,6 +260,13 @@ function formatMatrixMarkdown(
     `| \`free\` | ${describe(active.free)} |`,
     `| \`fast\` | ${describe(active.fast)} |`,
     `| \`reasoning\` | ${describe(active.reasoning)} |`,
+    ``,
+    `## Nivel C — Modelos disponibles detectados (\`${accessMode}\`)`,
+    `| Modelo | Proveedor | Precio in/out | Contexto | Multiplicador | Costo efectivo | Tier asignado |`,
+    `| :--- | :--- | :--- | :--- | :--- | :--- | :--- |`,
+    ...(tableRows.length > 0
+      ? tableRows
+      : ["| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - |"]),
   ].join("\n");
 }
 
@@ -201,11 +278,21 @@ export function classifyModels(
     nowUtc?: Date;
     allowContributor?: boolean;
     profile?: ModelProfile;
+    accessMode?: AccessMode;
+    profileSource?: "auto" | "env";
+    goDetection?: GoDetectionInfo;
   },
 ): Omit<CatalogSnapshot, "updatedAt" | "ttlHours" | "source"> {
   const nowUtc = opts?.nowUtc ?? new Date();
   const allowContributor = opts?.allowContributor ?? false;
   const profile = opts?.profile ?? "free";
+  const accessMode: AccessMode = opts?.accessMode ?? (profile === "go" ? "free+go" : "free");
+  const profileSource = opts?.profileSource ?? "auto";
+  const goDetection: GoDetectionInfo = opts?.goDetection ?? {
+    checked: false,
+    available: accessMode === "free+go",
+    reason: accessMode === "free+go" ? "go_assumed" : "free_only",
+  };
 
   const entries: CatalogModelEntry[] = [];
   const seen = new Set<string>();
@@ -320,21 +407,30 @@ export function classifyModels(
 
   const tiers = { free: freeTier, go: goTier };
   const active = tiers[profile];
-  const envVars = {
-    OPENCODE_BRIDGE_FREE_MODELS: active.free.join(","),
-    OPENCODE_BRIDGE_FAST_MODELS: active.fast.join(","),
-    OPENCODE_BRIDGE_REASONING_MODELS: active.reasoning.join(","),
-  };
+  const envVars = buildEnvVars(profile, accessMode, active);
 
   const byModel = new Map(entries.map((e) => [e.model, e]));
   const matrixMarkdown = formatMatrixMarkdown(
     profile,
+    accessMode,
+    profileSource,
+    goDetection,
     tiers,
     byModel,
+    entries,
     nowUtc.toISOString(),
   );
 
-  return { profile, models: entries, tiers, envVars, matrixMarkdown };
+  return {
+    profile,
+    accessMode,
+    profileSource,
+    goDetection,
+    models: entries,
+    tiers,
+    envVars,
+    matrixMarkdown,
+  };
 }
 
 async function defaultListLocalModels(): Promise<{
@@ -391,6 +487,67 @@ async function defaultFetchRemoteCatalog(): Promise<Record<string, any> | null> 
   }
 }
 
+async function defaultProbeGoModel(model: string): Promise<GoProbeResult> {
+  const opencodeConfigPath = path.resolve(import.meta.dir, "..", "..", "opencode.json");
+  try {
+    const proc = Bun.spawn(
+      [
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--agent",
+        "subagent-readonly",
+        "-m",
+        model,
+        "Reply OK",
+      ],
+      {
+        env: { ...process.env, OPENCODE_CONFIG: opencodeConfigPath },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill();
+    }, 15_000);
+    try {
+      const [code, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      if (timedOut) {
+        return { ok: false, reason: "timeout" };
+      }
+      const { errorText } = parseCliNdjson(stdout);
+      if (code === 0 && !errorText) {
+        return { ok: true, reason: "ok" };
+      }
+      const combined = errorText || stderr.trim() || `exit_${code}`;
+      if (detectRateLimit(combined)) {
+        return {
+          ok: true,
+          rateLimited: true,
+          reason: "rate_limited_but_authenticated",
+        };
+      }
+      return { ok: false, reason: combined.slice(0, 160) };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: (err instanceof Error ? err.message : String(err)).slice(0, 160),
+    };
+  }
+}
+
 export interface ModelCatalogOptions {
   env?: Record<string, string | undefined>;
   cacheDir?: string;
@@ -398,6 +555,7 @@ export interface ModelCatalogOptions {
   listLocalModels?: () => Promise<string[]>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   fetchRemoteCatalog?: () => Promise<Record<string, any> | null>;
+  probeGoModel?: (model: string) => Promise<GoProbeResult>;
 }
 
 export class ModelCatalogManager {
@@ -409,6 +567,7 @@ export class ModelCatalogManager {
   private readonly listLocalModels?: () => Promise<string[]>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly fetchRemoteCatalog: () => Promise<Record<string, any> | null>;
+  private readonly probeGoModel: (model: string) => Promise<GoProbeResult>;
   private cached?: CatalogSnapshot;
   private inFlightRefresh?: Promise<CatalogSnapshot>;
 
@@ -423,6 +582,7 @@ export class ModelCatalogManager {
     this.ttlMs = this.ttlHours * 3_600_000;
     this.listLocalModels = opts?.listLocalModels;
     this.fetchRemoteCatalog = opts?.fetchRemoteCatalog ?? defaultFetchRemoteCatalog;
+    this.probeGoModel = opts?.probeGoModel ?? defaultProbeGoModel;
     this.cached = this.loadDiskCacheSync();
   }
 
@@ -439,7 +599,23 @@ export class ModelCatalogManager {
       const raw = readFileSync(this.getCachePaths().catalogJson, "utf8");
       const parsed = JSON.parse(raw) as CatalogSnapshot;
       if (parsed?.tiers?.free && parsed?.tiers?.go && parsed?.updatedAt) {
-        return parsed;
+        const profile = parsed.profile === "go" ? "go" : "free";
+        const accessMode: AccessMode =
+          parsed.accessMode ?? (profile === "go" ? "free+go" : "free");
+        const profileSource = parsed.profileSource ?? "auto";
+        const goDetection: GoDetectionInfo = parsed.goDetection ?? {
+          checked: false,
+          available: accessMode === "free+go",
+          reason: "legacy_cache",
+        };
+        return {
+          ...parsed,
+          profile,
+          accessMode,
+          profileSource,
+          goDetection,
+          envVars: buildEnvVars(profile, accessMode, parsed.tiers[profile]),
+        };
       }
     } catch {
       // No disk cache yet
@@ -451,6 +627,17 @@ export class ModelCatalogManager {
     const ts = Date.parse(snap.updatedAt);
     if (!Number.isFinite(ts)) return true;
     return this.now() - ts >= this.ttlMs;
+  }
+
+  getEffectiveProfileSync(): ModelProfile {
+    const cfg = resolveProfileConfig(this.env);
+    if (cfg === "free" || cfg === "go") {
+      return cfg;
+    }
+    if (!this.cached) {
+      this.cached = this.loadDiskCacheSync();
+    }
+    return this.cached?.profile ?? "free";
   }
 
   getCachedTiersSync(profile: ModelProfile): Record<Tier, string[]> | undefined {
@@ -466,6 +653,47 @@ export class ModelCatalogManager {
     }
   }
 
+  notifyGoAuthFailure(reason?: string): void {
+    if (resolveProfileConfig(this.env) !== "auto") return;
+    if (!this.cached) {
+      this.cached = this.loadDiskCacheSync();
+    }
+    if (!this.cached || this.cached.profile !== "go") return;
+
+    const nowDate = new Date(this.now());
+    const goDetection: GoDetectionInfo = {
+      checked: true,
+      available: false,
+      probeModel: this.cached.goDetection?.probeModel,
+      reason: (reason ?? "runtime_auth_error").slice(0, 160),
+    };
+    const envVars = buildEnvVars("free", "free", this.cached.tiers.free);
+    const byModel = new Map(this.cached.models.map((m) => [m.model, m]));
+    const matrixMarkdown = formatMatrixMarkdown(
+      "free",
+      "free",
+      "auto",
+      goDetection,
+      this.cached.tiers,
+      byModel,
+      this.cached.models,
+      nowDate.toISOString(),
+    );
+
+    const updated: CatalogSnapshot = {
+      ...this.cached,
+      updatedAt: nowDate.toISOString(),
+      profile: "free",
+      accessMode: "free",
+      profileSource: "auto",
+      goDetection,
+      envVars,
+      matrixMarkdown,
+    };
+    this.cached = updated;
+    void this.writeCacheFiles(updated).catch(() => {});
+  }
+
   async getSnapshot(opts?: { refresh?: boolean }): Promise<CatalogSnapshot> {
     if (opts?.refresh) {
       return await this.refresh();
@@ -474,6 +702,16 @@ export class ModelCatalogManager {
       this.cached = this.loadDiskCacheSync();
     }
     if (!this.cached) {
+      return await this.refresh();
+    }
+    const cfg = resolveProfileConfig(this.env);
+    if (
+      (cfg === "free" || cfg === "go") &&
+      (this.cached.profile !== cfg || this.cached.profileSource !== "env")
+    ) {
+      return await this.refresh();
+    }
+    if (cfg === "auto" && this.cached.profileSource === "env") {
       return await this.refresh();
     }
     if (this.isExpired(this.cached)) {
@@ -492,22 +730,88 @@ export class ModelCatalogManager {
     return await this.inFlightRefresh;
   }
 
+  private async writeCacheFiles(snapshot: CatalogSnapshot): Promise<void> {
+    await fs.mkdir(this.cacheDir, { recursive: true });
+    const paths = this.getCachePaths();
+    const envContent = [
+      `# Generado automáticamente por opencode-mcp-bridge (acceso: ${snapshot.accessMode}, perfil: ${snapshot.profile} [${snapshot.profileSource}], source: ${snapshot.source})`,
+      `# Actualizado: ${snapshot.updatedAt}`,
+      `OPENCODE_BRIDGE_DETECTED_ACCESS=${snapshot.envVars.OPENCODE_BRIDGE_DETECTED_ACCESS}`,
+      `OPENCODE_BRIDGE_ACTIVE_PROFILE=${snapshot.envVars.OPENCODE_BRIDGE_ACTIVE_PROFILE}`,
+      `OPENCODE_BRIDGE_FREE_MODELS=${snapshot.envVars.OPENCODE_BRIDGE_FREE_MODELS}`,
+      `OPENCODE_BRIDGE_FAST_MODELS=${snapshot.envVars.OPENCODE_BRIDGE_FAST_MODELS}`,
+      `OPENCODE_BRIDGE_REASONING_MODELS=${snapshot.envVars.OPENCODE_BRIDGE_REASONING_MODELS}`,
+      "",
+    ].join("\n");
+
+    await Promise.all([
+      Bun.write(paths.catalogJson, JSON.stringify(snapshot, null, 2)),
+      Bun.write(paths.modelsEnv, envContent),
+      Bun.write(paths.matrixMd, snapshot.matrixMarkdown + "\n"),
+    ]);
+  }
+
   private async doRefresh(): Promise<CatalogSnapshot> {
     const localResult = this.listLocalModels
       ? { models: await this.listLocalModels(), usedDefaults: false }
       : await defaultListLocalModels();
     const remoteCatalog = await this.fetchRemoteCatalog();
 
-    const profile = resolveModelProfile(this.env);
+    const profileConfig = resolveProfileConfig(this.env);
     const allowContributor = ["1", "true"].includes(
       this.env.OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR?.trim().toLowerCase() ?? "",
     );
     const nowDate = new Date(this.now());
 
+    const prelim = classifyModels(localResult.models, remoteCatalog, {
+      nowUtc: nowDate,
+      allowContributor,
+      profile: "free",
+    });
+
+    const hasListedGo = prelim.models.some((m) => m.provider === "opencode-go");
+    const probeModel = prelim.tiers.go.fast[0] ?? GO_TIER_MODELS.fast[0]!;
+
+    let profile: ModelProfile;
+    let accessMode: AccessMode;
+    let profileSource: "auto" | "env";
+    let goDetection: GoDetectionInfo;
+
+    if (profileConfig === "free") {
+      profile = "free";
+      accessMode = "free";
+      profileSource = "env";
+      goDetection = { checked: false, available: false, reason: "forced_by_env_free" };
+    } else if (profileConfig === "go") {
+      profile = "go";
+      accessMode = "free+go";
+      profileSource = "env";
+      goDetection = { checked: false, available: true, reason: "forced_by_env_go" };
+    } else if (!hasListedGo) {
+      profile = "free";
+      accessMode = "free";
+      profileSource = "auto";
+      goDetection = { checked: false, available: false, reason: "no_go_models_listed" };
+    } else {
+      const probe = await this.probeGoModel(probeModel);
+      profileSource = "auto";
+      profile = probe.ok ? "go" : "free";
+      accessMode = probe.ok ? "free+go" : "free";
+      goDetection = {
+        checked: true,
+        available: probe.ok,
+        probeModel,
+        reason: probe.reason,
+      };
+    }
+
     const classified = classifyModels(localResult.models, remoteCatalog, {
       nowUtc: nowDate,
       allowContributor,
       profile,
+      accessMode,
+      profileSource,
+      goDetection,
     });
 
     const source: CatalogSnapshot["source"] = localResult.usedDefaults
@@ -525,23 +829,7 @@ export class ModelCatalogManager {
       ...classified,
     };
 
-    await fs.mkdir(this.cacheDir, { recursive: true });
-    const paths = this.getCachePaths();
-    const envContent = [
-      `# Generado automáticamente por opencode-mcp-bridge (perfil: ${profile}, source: ${source})`,
-      `# Actualizado: ${snapshot.updatedAt}`,
-      `OPENCODE_BRIDGE_FREE_MODELS=${snapshot.envVars.OPENCODE_BRIDGE_FREE_MODELS}`,
-      `OPENCODE_BRIDGE_FAST_MODELS=${snapshot.envVars.OPENCODE_BRIDGE_FAST_MODELS}`,
-      `OPENCODE_BRIDGE_REASONING_MODELS=${snapshot.envVars.OPENCODE_BRIDGE_REASONING_MODELS}`,
-      "",
-    ].join("\n");
-
-    await Promise.all([
-      Bun.write(paths.catalogJson, JSON.stringify(snapshot, null, 2)),
-      Bun.write(paths.modelsEnv, envContent),
-      Bun.write(paths.matrixMd, snapshot.matrixMarkdown + "\n"),
-    ]);
-
+    await this.writeCacheFiles(snapshot);
     this.cached = snapshot;
     return snapshot;
   }

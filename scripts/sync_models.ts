@@ -6,7 +6,10 @@ const snap = await manager.refresh();
 console.log(
   JSON.stringify(
     {
+      access_mode: snap.accessMode,
       profile: snap.profile,
+      profile_source: snap.profileSource,
+      go_detection: snap.goDetection,
       source: snap.source,
       updated_at: snap.updatedAt,
       ttl_hours: snap.ttlHours,

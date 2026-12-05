@@ -8,6 +8,7 @@ import {
   type Tier,
 } from "../tools/lib/bridge_core.ts";
 import { createDefaultExecutor } from "../tools/lib/cli_executor.ts";
+import { ModelCatalogManager } from "../tools/lib/model_catalog.ts";
 
 async function createSmokeRepo(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-smoke-repo-"));
@@ -60,7 +61,12 @@ const repo = await createSmokeRepo();
 let exitCode = 0;
 
 try {
-  const svc = new BridgeService(createDefaultExecutor(), { env: process.env });
+  const catalog = new ModelCatalogManager({ env: process.env });
+  const snap = await catalog.getSnapshot();
+  const svc = new BridgeService(createDefaultExecutor(), {
+    env: process.env,
+    catalog,
+  });
   const results = [];
   for (const tier of ["free", "fast", "reasoning"] as const) {
     const r = await runReadonlyJob(
@@ -123,11 +129,13 @@ try {
     exitCode = 1;
   }
 
-  const profile = process.env.OPENCODE_BRIDGE_PROFILE?.trim().toLowerCase() || "free";
   console.log(
     JSON.stringify(
       {
-        profile,
+        access_mode: snap.accessMode,
+        profile: snap.profile,
+        profile_source: snap.profileSource,
+        go_detection: snap.goDetection,
         results,
         parallel,
         permission_block: {

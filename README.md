@@ -69,7 +69,7 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 
 | Variable | Uso |
 | :--- | :--- |
-| `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free` vía CLI oficial `opencode run --standalone`, sin requerir Go) o `"go"` (activa `opencode-go/*` vía CLI oficial en `fast` y `reasoning`, manteniendo `tier: "free"` operativo). |
+| `OPENCODE_BRIDGE_PROFILE` | Modo del perfil: `"auto"` por defecto (detecta automáticamente `free` vs `free+go` verificando `opencode models` + sonda cacheada y degrada en caliente a `free` si Go devuelve `401`/`403`), `"free"` (fuerza solo `opencode/*-free`) o `"go"` (fuerza cascadas `opencode-go/*` sin sonda). |
 | `OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS` | Límite máximo de subagentes CLI ejecutándose en paralelo (entero `>= 1`, por defecto `3`). |
 | `OPENCODE_BRIDGE_CATALOG_TTL_HOURS` | Intervalo de refresco automático del catálogo local (horas, por defecto `6`). |
 | `OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR` | `1` / `true` para incluir modelos `*-contributor*` en la selección automática (excluidos por defecto). |
@@ -79,17 +79,19 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 | `OPENCODE_BRIDGE_FAST_MODELS` | Lista CSV ordenada de modelos para el tier `fast` (prioridad sobre el perfil). |
 | `OPENCODE_BRIDGE_REASONING_MODELS` | Lista CSV ordenada de modelos para el tier `reasoning` (prioridad sobre el perfil). |
 
-### Activar modelos de OpenCode Go
+### Autodetección `free` vs `free+go` y overrides
 
-Cuando actives o renueves tu suscripción de **OpenCode Go** en `opencode auth`, puedes cambiar el plugin de `free` a los modelos Go de dos formas (en 1 paso):
+Por defecto (`OPENCODE_BRIDGE_PROFILE=auto`), el catálogo comprueba si existen modelos `opencode-go/*` en `opencode models` y ejecuta una sola sonda ligera cacheada por TTL (6 h). Según el resultado fija automáticamente `OPENCODE_BRIDGE_DETECTED_ACCESS` (`free` o `free+go`), `OPENCODE_BRIDGE_ACTIVE_PROFILE` (`free` o `go`), las cascadas en `.cache/models.env` y la tabla completa de modelos en `.cache/model-matrix.md`.
 
-1. **Variable de entorno del sistema:** define `OPENCODE_BRIDGE_PROFILE=go` antes de iniciar Antigravity.
-2. **En `mcp_config.json` del plugin:** añade un bloque `"env"` al servidor `opencode-mcp-bridge`:
-   ```json
-   "env": {
-     "OPENCODE_BRIDGE_PROFILE": "go"
-   }
-   ```
+Si un job en modo `auto` recibe `401`/`403` de suscripción en un modelo Go, `BridgeService` degrada ese job y el catálogo efectivo a `free` en caliente sin perder el trabajo.
+
+Para forzar un perfil manualmente (por ejemplo al activar o depurar **OpenCode Go**), define `OPENCODE_BRIDGE_PROFILE=go` (o `free`) en el entorno o en el bloque `"env"` de `mcp_config.json`:
+
+```json
+"env": {
+  "OPENCODE_BRIDGE_PROFILE": "go"
+}
+```
 
 ## Verificación y catálogo de modelos
 

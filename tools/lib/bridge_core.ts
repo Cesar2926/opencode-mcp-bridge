@@ -27,6 +27,8 @@ export interface SessionExecutor {
 }
 
 export type ModelProfile = "free" | "go";
+export type ProfileConfig = "auto" | ModelProfile;
+export type AccessMode = "free" | "free+go";
 
 const FREE_MODELS_CASCADE = [
   "opencode/deepseek-v4.1-flash-free",
@@ -67,24 +69,42 @@ const TIER_ENV_KEYS: Record<Tier, string> = {
 
 const MAX_STDOUT_CHARS = 4000;
 const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
+const AUTH_ERROR_RE =
+  /\b401\b|\b403\b|provider\.auth|subscription|invalid credential|unauthorized/i;
 
-export function resolveModelProfile(
+export function detectAuthError(text?: string): boolean {
+  return Boolean(text && AUTH_ERROR_RE.test(text));
+}
+
+export function resolveProfileConfig(
   env: Record<string, string | undefined> = process.env,
-): ModelProfile {
-  const rawProfile = env.OPENCODE_BRIDGE_PROFILE?.trim().toLowerCase() || "free";
-  if (rawProfile !== "free" && rawProfile !== "go") {
+): ProfileConfig {
+  const rawProfile = env.OPENCODE_BRIDGE_PROFILE?.trim().toLowerCase() || "auto";
+  if (rawProfile !== "auto" && rawProfile !== "free" && rawProfile !== "go") {
     throw new Error(
-      `OPENCODE_BRIDGE_PROFILE inválido: "${rawProfile}". Valores permitidos: "free" o "go".`,
+      `OPENCODE_BRIDGE_PROFILE inválido: "${rawProfile}". Valores permitidos: "auto", "free" o "go".`,
     );
   }
   return rawProfile;
 }
 
+export function resolveModelProfile(
+  env: Record<string, string | undefined> = process.env,
+  detectedProfile?: ModelProfile,
+): ModelProfile {
+  const cfg = resolveProfileConfig(env);
+  if (cfg === "free" || cfg === "go") {
+    return cfg;
+  }
+  return detectedProfile ?? "free";
+}
+
 export function resolveTierModels(
   env: Record<string, string | undefined> = process.env,
   cachedTiers?: Partial<Record<Tier, readonly string[]>>,
+  detectedProfile?: ModelProfile,
 ): Record<Tier, string[]> {
-  const profile = resolveModelProfile(env);
+  const profile = resolveModelProfile(env, detectedProfile);
   const base = profile === "go" ? GO_TIER_MODELS : FREE_TIER_MODELS;
   const result = {} as Record<Tier, string[]>;
   for (const tier of ["free", "fast", "reasoning"] as const) {
@@ -319,8 +339,10 @@ export interface SpawnInput {
 }
 
 export interface CatalogProvider {
+  getEffectiveProfileSync(): ModelProfile;
   getCachedTiersSync(profile: ModelProfile): Record<Tier, string[]> | undefined;
   maybeRefreshInBackground(): void;
+  notifyGoAuthFailure?(reason?: string): void;
 }
 
 export interface MemoryStoreProvider {
@@ -450,10 +472,15 @@ export class BridgeService {
       const created = await createWorktree(job.repoPath, jobId);
       worktreeDir = created.worktreeDir;
       const baseRef = created.baseRef;
-      const profile = resolveModelProfile(this.env);
+      const profileConfig = resolveProfileConfig(this.env);
+      const profile =
+        profileConfig === "auto"
+          ? (this.catalog?.getEffectiveProfileSync() ?? "free")
+          : profileConfig;
       const cachedTiers = this.catalog?.getCachedTiersSync(profile);
       this.catalog?.maybeRefreshInBackground();
-      const models = resolveTierModels(this.env, cachedTiers)[job.tier];
+      let models = resolveTierModels(this.env, cachedTiers, profile)[job.tier];
+      let downgradedToFree = false;
       const ctx =
         this.memory && job.useMemory
           ? this.memory.buildContextBlock({
@@ -495,6 +522,25 @@ export class BridgeService {
           continue;
         }
         if (out.stderr) {
+          if (
+            profileConfig === "auto" &&
+            !downgradedToFree &&
+            model.startsWith("opencode-go/") &&
+            detectAuthError(out.stderr)
+          ) {
+            downgradedToFree = true;
+            this.catalog?.notifyGoAuthFailure?.(out.stderr);
+            if (job.mode === "worker") {
+              await resetWorktree(worktreeDir, baseRef);
+            }
+            models = resolveTierModels(
+              this.env,
+              this.catalog?.getCachedTiersSync("free"),
+              "free",
+            )[job.tier];
+            i = -1;
+            continue;
+          }
           nextStatus = "failed";
           job.stdoutSummary = truncateSummary(out.stdout ?? "");
           job.stderr = out.stderr;
