@@ -2,11 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { BridgeService } from "./lib/bridge_core.ts";
-import { SdkSessionExecutor } from "./lib/sdk_executor.ts";
+import { createDefaultExecutor } from "./lib/cli_executor.ts";
 
 process.env.OPENCODE_DB ??= ":memory:";
 
-const service = new BridgeService(new SdkSessionExecutor());
+const service = new BridgeService(createDefaultExecutor());
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",

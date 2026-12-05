@@ -51,6 +51,21 @@
           "rsync*": "deny",
           "sftp*": "deny"
         },
+        "shell": {
+          "*": "allow",
+          "git push*": "deny",
+          "rm -rf*": "deny",
+          "rm -fr*": "deny",
+          "Remove-Item*": "deny",
+          "del /s*": "deny",
+          "rmdir /s*": "deny",
+          "git reset --hard*": "deny",
+          "git clean*": "deny",
+          "ssh*": "deny",
+          "scp*": "deny",
+          "rsync*": "deny",
+          "sftp*": "deny"
+        },
         "external_directory": "deny",
         "question": "deny",
         "subagent": "deny"

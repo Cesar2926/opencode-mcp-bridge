@@ -10,7 +10,7 @@ Plugin compartible de Antigravity con servidor MCP (`stdio`, Bun/TypeScript) par
   - `tools/opencode_bridge.ts` (3 herramientas MCP) y `tests/opencode_bridge.test.ts` (repos Git reales + mocks + handshake `tools/list`).
 
 - **S2 — Ejecutor real `@opencode/sdk`, smoke de 3 tiers y registro en Antigravity (Implementado):**
-  - `tools/lib/sdk_executor.ts`: `SdkSessionExecutor` con `@opencode/sdk@2.4.5` (`OPENCODE_DB=":memory:"`, `fs.filewatcher: false`), hidratación read-only de credenciales activas desde `opencode.db`, agentes `plan`/`build` reforzados con `buildSessionPermissions(mode)`, guardia fail-closed sobre `permission.asked`, captura de errores en `idle`/`assistant` (`extractAssistantResult`) y timeout duro (`AbortSignal` + `interrupt` + `close`).
+  - `tools/lib/cli_executor.ts` + `tools/lib/sdk_executor.ts` (`RoutedSessionExecutor`): `opencode/*-free` corre vía CLI oficial (`opencode run --standalone --format json`, `OPENCODE_CONFIG` al `opencode.json` del plugin); `opencode-go/*` corre vía `@opencode/sdk@2.4.5` (`OPENCODE_DB=":memory:"`, `fs.filewatcher: false`, hidratación read-only desde `opencode.db`, agentes `plan`/`build` con `buildSessionPermissions(mode)`, guardia fail-closed y captura de errores en `idle`/`assistant`).
   - Perfil `OPENCODE_BRIDGE_PROFILE` (`"free"` por defecto | `"go"` para activar `opencode-go/*` en `fast` y `reasoning`) en `resolveTierModels()`.
   - `scripts/smoke_tiers.ts` (`bun run smoke`) validando `free`, `fast` y `reasoning` en modo `readonly` con cascada completa.
   - Registro y verificación del plugin en Antigravity (`~/.gemini/config/plugins.json` + `GetAllPlugins`).

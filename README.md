@@ -67,7 +67,7 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 
 | Variable | Uso |
 | :--- | :--- |
-| `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free`) o `"go"` (activa `opencode-go/*` en `fast` y `reasoning`). |
+| `OPENCODE_BRIDGE_PROFILE` | Perfil de modelos: `"free"` por defecto (todos los tiers usan `opencode/*-free` vía CLI oficial `opencode run --standalone`, sin requerir Go) o `"go"` (activa `opencode-go/*` vía `@opencode/sdk` en `fast` y `reasoning`, manteniendo `tier: "free"` operativo). |
 | `REPO_PATH` | Repositorio destino por defecto cuando no se envía `repo_path`. |
 | `OPENCODE_API_KEY` | Token opcional si no usas credenciales guardadas en `opencode auth`. |
 | `OPENCODE_BRIDGE_FREE_MODELS` | Lista CSV ordenada de modelos para el tier `free` (prioridad sobre el perfil). |

@@ -20,6 +20,10 @@ import {
   extractAssistantResult,
   type SessionPermissionRule,
 } from "../tools/lib/sdk_executor.ts";
+import {
+  parseCliNdjson,
+  RoutedSessionExecutor,
+} from "../tools/lib/cli_executor.ts";
 
 class MockExecutor implements SessionExecutor {
   calls: SessionRunInput[] = [];
@@ -455,5 +459,65 @@ describe("BridgeService & WorktreeManager", () => {
     ]);
     expect(idleAfterEmptyAssistant.errorText).toContain("403");
     expect(idleAfterEmptyAssistant.errorText).toContain("Subscription ended");
+  });
+
+  test("10. parseCliNdjson deduplica por último messageID y RoutedSessionExecutor enruta free vs go", async () => {
+    const ndjson = [
+      JSON.stringify({
+        type: "text",
+        part: { messageID: "m1", text: "OK" },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        part: { reason: "stop" },
+      }),
+      JSON.stringify({
+        type: "text",
+        part: { messageID: "m2", text: "OK" },
+      }),
+    ].join("\n");
+    expect(parseCliNdjson(ndjson)).toEqual({ text: "OK", errorText: undefined });
+
+    const errNdjson = JSON.stringify({
+      type: "error",
+      error: { status: 429, message: "Free usage limit reached" },
+    });
+    expect(parseCliNdjson(errNdjson).errorText).toContain("429");
+    expect(parseCliNdjson(errNdjson).errorText).toContain("Free usage limit reached");
+
+    const cliCalls: string[] = [];
+    const sdkCalls: string[] = [];
+    const routed = new RoutedSessionExecutor(
+      new MockExecutor((i) => {
+        cliCalls.push(i.model);
+        return { stdout: "cli" };
+      }),
+      new MockExecutor((i) => {
+        sdkCalls.push(i.model);
+        return { stdout: "sdk" };
+      }),
+    );
+
+    const rFree = await routed.run({
+      worktreeDir: ".",
+      repoPath: ".",
+      task: "t",
+      model: "opencode/deepseek-v4.1-flash-free",
+      mode: "readonly",
+      timeoutMs: 10000,
+    });
+    expect(rFree.stdout).toBe("cli");
+
+    const rGo = await routed.run({
+      worktreeDir: ".",
+      repoPath: ".",
+      task: "t",
+      model: "opencode-go/deepseek-v4.1-flash",
+      mode: "readonly",
+      timeoutMs: 10000,
+    });
+    expect(rGo.stdout).toBe("sdk");
+    expect(cliCalls).toEqual(["opencode/deepseek-v4.1-flash-free"]);
+    expect(sdkCalls).toEqual(["opencode-go/deepseek-v4.1-flash"]);
   });
 });

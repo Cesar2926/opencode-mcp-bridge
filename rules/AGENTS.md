@@ -9,6 +9,7 @@ Usa las herramientas de `opencode-mcp-bridge` para delegar tareas acotadas en wo
 - Cambios pequeños o triviales (<~20 líneas en un solo archivo).
 
 ## Selección de tier y modo en OpenCode
+Todos los tiers operan por defecto con el perfil `free` (sin requerir OpenCode Go) y escalan automáticamente a `opencode-go/*` cuando `OPENCODE_BRIDGE_PROFILE=go`:
 - `tier: "free"`, `mode: "readonly"`: lectura, resúmenes de módulos y análisis de código sin mutar archivos.
 - `tier: "free"` o `"fast"`, `mode: "worker"`: ediciones mecánicas acotadas respaldadas por tests automáticos.
 - `tier: "fast"`, `mode: "worker"`: implementación acotada dentro de un slice vertical con verificación.
@@ -17,4 +18,5 @@ Usa las herramientas de `opencode-mcp-bridge` para delegar tareas acotadas en wo
 ## Reglas obligatorias de uso
 1. Pasa siempre `repo_path` con la ruta absoluta de la raíz del workspace actual al llamar a `spawn_opencode_agent`.
 2. Flujo obligatorio: `spawn_opencode_agent` → sondear con `get_agent_result(job_id)` → revisar `diff_stat` y `stdout_summary` → `apply_agent_changes(job_id)`.
-3. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.
+3. **Pauta de sondeo:** espera ~10–15 s entre llamadas a `get_agent_result(job_id)` (o aprovecha el intervalo para trabajo independiente en paralelo) en lugar de sondear en bucle rápido.
+4. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.

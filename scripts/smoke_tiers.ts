@@ -7,7 +7,7 @@ import {
   git,
   type Tier,
 } from "../tools/lib/bridge_core.ts";
-import { SdkSessionExecutor } from "../tools/lib/sdk_executor.ts";
+import { createDefaultExecutor } from "../tools/lib/cli_executor.ts";
 
 async function createSmokeRepo(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-smoke-repo-"));
@@ -22,7 +22,7 @@ async function createSmokeRepo(): Promise<string> {
 }
 
 async function runTier(tier: Tier, repo: string) {
-  const svc = new BridgeService(new SdkSessionExecutor(), {
+  const svc = new BridgeService(createDefaultExecutor(), {
     env: process.env,
   });
 
