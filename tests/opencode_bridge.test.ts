@@ -869,4 +869,44 @@ describe("BridgeService & WorktreeManager", () => {
     expect(triedModels[0]).toStartWith("opencode-go/");
     expect(mgrGoOk.getEffectiveProfileSync()).toBe("free");
   });
+
+  test("14. waitForAgentResult long-poll despierta al terminar, respeta timeout y valida rango", async () => {
+    const repo = await createTempRepo();
+    const svc = new BridgeService(
+      new MockExecutor(async (input) => {
+        const delayMs = input.task === "rapido" ? 120 : 1500;
+        await Bun.sleep(delayMs);
+        return { stdout: `ok-${input.task}` };
+      }),
+    );
+
+    const t0 = Date.now();
+    const fastJob = await svc.spawnAgent({
+      task: "rapido",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const fastRes = await svc.waitForAgentResult(fastJob.job_id, 5);
+    const elapsedFast = Date.now() - t0;
+    expect(fastRes.status).toBe("done");
+    expect(fastRes.stdout_summary).toBe("ok-rapido");
+    expect(elapsedFast).toBeLessThan(2000);
+
+    const slowJob = await svc.spawnAgent({
+      task: "lento",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const firstWait = await svc.waitForAgentResult(slowJob.job_id, 1);
+    expect(firstWait.status).toBe("running");
+    const secondWait = await svc.waitForAgentResult(slowJob.job_id, 5);
+    expect(secondWait.status).toBe("done");
+    expect(secondWait.stdout_summary).toBe("ok-lento");
+
+    await expect(svc.waitForAgentResult(fastJob.job_id, -1)).rejects.toThrow(/wait_sec/);
+    await expect(svc.waitForAgentResult(fastJob.job_id, 61)).rejects.toThrow(/wait_sec/);
+    await expect(svc.waitForAgentResult(fastJob.job_id, 1.5)).rejects.toThrow(/wait_sec/);
+  });
 });

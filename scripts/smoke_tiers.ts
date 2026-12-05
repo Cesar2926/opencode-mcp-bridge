@@ -23,12 +23,13 @@ async function createSmokeRepo(): Promise<string> {
 }
 
 async function waitJob(svc: BridgeService, jobId: string) {
-  let result = svc.getAgentResult(jobId);
+  let polls = 1;
+  let result = await svc.waitForAgentResult(jobId, 45);
   while (result.status === "running") {
-    await Bun.sleep(250);
-    result = svc.getAgentResult(jobId);
+    polls++;
+    result = await svc.waitForAgentResult(jobId, 45);
   }
-  return result;
+  return { ...result, polls };
 }
 
 async function runReadonlyJob(
@@ -50,6 +51,7 @@ async function runReadonlyJob(
     tier,
     model: result.model ?? DEFAULT_TIER_MODELS[tier][0],
     status: result.status,
+    polls: result.polls,
     has_patch: result.has_patch,
     latency_ms: Date.now() - t0,
     summary: result.stdout_summary.slice(0, 200),

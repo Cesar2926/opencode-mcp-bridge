@@ -65,14 +65,15 @@ server.registerTool(
   "get_agent_result",
   {
     description:
-      "Consulta el estado, salida resumida (<=4000 chars) y diff --stat de un job de OpenCode.",
+      "Consulta el estado, salida resumida (<=4000 chars) y diff --stat de un job de OpenCode; admite long-poll con wait_sec (0..60) para ahorrar turnos.",
     inputSchema: {
       job_id: z.string().min(1),
+      wait_sec: z.number().int().min(0).max(60).optional(),
     },
   },
-  async ({ job_id }) => {
+  async ({ job_id, wait_sec }) => {
     try {
-      return ok(service.getAgentResult(job_id));
+      return ok(await service.waitForAgentResult(job_id, wait_sec));
     } catch (err) {
       return fail(err);
     }

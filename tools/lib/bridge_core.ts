@@ -320,6 +320,7 @@ interface JobRecord {
   applied: boolean;
   startedAt: number;
   finishedAt?: number;
+  waiters: Array<() => void>;
 }
 
 function truncateSummary(text: string): string {
@@ -447,6 +448,7 @@ export class BridgeService {
       stdoutSummary: "",
       applied: false,
       startedAt: this.now(),
+      waiters: [],
     });
 
     void this.runJob(jobId);
@@ -598,6 +600,9 @@ export class BridgeService {
       }
       job.status = nextStatus;
       job.finishedAt = this.now();
+      for (const wake of job.waiters.splice(0)) {
+        wake();
+      }
     }
   }
 
@@ -614,6 +619,33 @@ export class BridgeService {
       has_patch: Boolean(job.patchPath),
       applied: job.applied,
     };
+  }
+
+  async waitForAgentResult(jobId: string, waitSec = 0) {
+    if (!Number.isInteger(waitSec) || waitSec < 0 || waitSec > 60) {
+      throw new Error("wait_sec debe ser un entero entre 0 y 60.");
+    }
+    const job = this.jobs.get(jobId);
+    if (!job) throw new Error(`Job no encontrado: ${jobId}`);
+    if (waitSec === 0 || job.status !== "running") {
+      return this.getAgentResult(jobId);
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = job.waiters.indexOf(done);
+        if (idx !== -1) job.waiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = setTimeout(done, waitSec * 1000);
+      job.waiters.push(done);
+    });
+
+    return this.getAgentResult(jobId);
   }
 
   async applyAgentChanges(jobId: string) {

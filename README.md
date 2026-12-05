@@ -60,7 +60,7 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 | Herramienta | Parámetros clave | Descripción |
 | :--- | :--- | :--- |
 | `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`), `repo_path?`, `context_topic?`, `use_memory?` | Crea un `git worktree` temporal, inyecta contexto táctico si aplica y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
-| `get_agent_result` | `job_id` | Devuelve `status`, `model`, `stdout_summary` (≤4000 chars), `diff_stat`, `has_patch` y `applied`. |
+| `get_agent_result` | `job_id`, `wait_sec?` (`0..60`) | Devuelve `status`, `model`, `stdout_summary` (≤4000 chars), `diff_stat`, `has_patch` y `applied`; con `wait_sec > 0` espera al finalizar o vencer el intervalo (long-poll). |
 | `apply_agent_changes` | `job_id` | Valida con `git apply --check`, aplica el parche sobre el repo del job y elimina el `.patch` temporal. |
 | `get_model_matrix` | `refresh?` (`boolean`) | Devuelve cascadas eficientes por perfil, variables generadas, cooldowns activos y la matriz de decisión. |
 | `subagent_memory` | `action` (`save` \| `search` \| `clear`), `repo_path?`, `topic?`, `content?`, `query?`, `limit?` | Memoria táctica compartida por repo en `bun:sqlite` FTS5 (`.cache/memory.db`) sin añadir esquemas MCP al subagente. |

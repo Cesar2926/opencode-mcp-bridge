@@ -18,7 +18,12 @@ El plugin opera por defecto en modo `auto` (`OPENCODE_BRIDGE_PROFILE=auto`, con 
 ## Reglas obligatorias de uso
 1. Pasa siempre `repo_path` con la ruta absoluta de la raíz del workspace actual al llamar a `spawn_opencode_agent`.
 2. Flujo obligatorio: `spawn_opencode_agent` → sondear con `get_agent_result(job_id)` → revisar `diff_stat` y `stdout_summary` → `apply_agent_changes(job_id)`.
-3. **Pauta de sondeo:** espera ~10–15 s entre llamadas a `get_agent_result(job_id)` (o aprovecha el intervalo para trabajo independiente en paralelo) en lugar de sondear en bucle rápido.
+3. **Pauta de sondeo (long-poll):** llama `get_agent_result(job_id, wait_sec: 30)` (hasta `60`) en lugar de sondear en bucle rápido para ahorrar turnos y contexto.
 4. Si necesitas ver costos, cascadas activas o cooldowns en curso, consulta `get_model_matrix` (usa `refresh: true` solo si cambiaste modelos o suscripción).
 5. Usa `subagent_memory` (`save` / `search` / `clear`) para compartir decisiones tácticas entre subagentes del mismo repo sin gastar tokens MCP dentro de ellos; pasa `context_topic` en `spawn_opencode_agent` si quieres priorizar un tema.
 6. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.
+
+## Frontera con `/swarm` y `/teamwork`
+- **Fan-out independiente** (varios archivos o módulos sin debate entre agentes): usa `opencode-mcp-bridge` directo en paralelo (con `wait_sec: 30`) o `run_workflow`; no envuelvas OpenCode dentro de workers de `/swarm` solo para sondear.
+- **Trabajo colaborativo con `@verifier` (`/swarm`):** usa workers nativos de Antigravity y recurre a `opencode-mcp-bridge` solo puntualmente para volumen pesado, pasando como `repo_path` el directorio del worktree propio del worker.
+- **Proyectos largos (`/teamwork`):** solo compatible en modo de integridad `development` (default) y tras inicializar `git init` + primer commit en la carpeta del proyecto; el Auditor nunca debe delegar su verificación a OpenCode.
