@@ -59,10 +59,11 @@ No necesitas editar `mcp_config.json` por proyecto ni fijar `REPO_PATH` globalme
 
 | Herramienta | Parámetros clave | Descripción |
 | :--- | :--- | :--- |
-| `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`), `repo_path?` | Crea un `git worktree` temporal y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
+| `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`), `repo_path?`, `context_topic?`, `use_memory?` | Crea un `git worktree` temporal, inyecta contexto táctico si aplica y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
 | `get_agent_result` | `job_id` | Devuelve `status`, `model`, `stdout_summary` (≤4000 chars), `diff_stat`, `has_patch` y `applied`. |
 | `apply_agent_changes` | `job_id` | Valida con `git apply --check`, aplica el parche sobre el repo del job y elimina el `.patch` temporal. |
 | `get_model_matrix` | `refresh?` (`boolean`) | Devuelve cascadas eficientes por perfil, variables generadas, cooldowns activos y la matriz de decisión. |
+| `subagent_memory` | `action` (`save` \| `search` \| `clear`), `repo_path?`, `topic?`, `content?`, `query?`, `limit?` | Memoria táctica compartida por repo en `bun:sqlite` FTS5 (`.cache/memory.db`) sin añadir esquemas MCP al subagente. |
 
 ## Variables de entorno opcionales
 
@@ -92,7 +93,7 @@ Cuando actives o renueves tu suscripción de **OpenCode Go** en `opencode auth`,
 
 ## Verificación y catálogo de modelos
 
-El servidor refresca de forma perezosa (TTL 6 h) la lista local de `opencode models` cruzada con `models.opencode.ai` (y fallback heurístico sin red), escribiendo `.cache/catalog.json`, `.cache/models.env` y `.cache/model-matrix.md` (o bajo `$PLUGIN_DATA` si está definido). Los overrides `OPENCODE_BRIDGE_*_MODELS` siempre tienen prioridad sobre el catálogo generado.
+El servidor refresca de forma perezosa (TTL 6 h) la lista local de `opencode models` cruzada con `models.opencode.ai` (y fallback heurístico sin red), escribiendo `.cache/catalog.json`, `.cache/models.env`, `.cache/model-matrix.md` y `.cache/memory.db` (o bajo `$PLUGIN_DATA` si está definido). Los overrides `OPENCODE_BRIDGE_*_MODELS` siempre tienen prioridad sobre el catálogo generado.
 
 ```bash
 bun run sync-models

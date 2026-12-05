@@ -3,17 +3,20 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   BridgeService,
+  resolveRepo,
   resolveTierModels,
 } from "./lib/bridge_core.ts";
 import { createDefaultExecutor } from "./lib/cli_executor.ts";
 import { ModelCatalogManager } from "./lib/model_catalog.ts";
+import { SubagentMemoryStore } from "./lib/memory_store.ts";
 
 const catalog = new ModelCatalogManager();
 void catalog.getSnapshot().catch((e) => {
   console.error("[opencode-mcp-bridge] catalog init:", e);
 });
 
-const service = new BridgeService(createDefaultExecutor(), { catalog });
+const memory = new SubagentMemoryStore();
+const service = new BridgeService(createDefaultExecutor(), { catalog, memory });
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",
@@ -45,6 +48,8 @@ server.registerTool(
       mode: z.enum(["readonly", "worker"]).optional(),
       timeout_sec: z.number().int().optional(),
       repo_path: z.string().optional(),
+      context_topic: z.string().optional(),
+      use_memory: z.boolean().optional(),
     },
   },
   async (args) => {
@@ -114,6 +119,52 @@ server.registerTool(
         cache_files: catalog.getCachePaths(),
         matrix_markdown: snap.matrixMarkdown,
       });
+    } catch (err) {
+      return fail(err);
+    }
+  },
+);
+
+server.registerTool(
+  "subagent_memory",
+  {
+    description:
+      "Guarda, busca (FTS5) o limpia notas tácticas compartidas por repositorio en SQLite local sin usar tokens MCP en los subagentes.",
+    inputSchema: {
+      action: z.enum(["save", "search", "clear"]),
+      repo_path: z.string().optional(),
+      topic: z.string().optional(),
+      content: z.string().optional(),
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(20).optional(),
+    },
+  },
+  async (args) => {
+    try {
+      const repoPath = await resolveRepo(args.repo_path);
+      if (args.action === "save") {
+        if (!args.topic?.trim() || !args.content?.trim()) {
+          throw new Error("save requiere topic y content no vacíos.");
+        }
+        return ok(
+          memory.save({
+            repoPath,
+            topic: args.topic,
+            content: args.content,
+            source: "orchestrator",
+          }),
+        );
+      }
+      if (args.action === "search") {
+        const entries = memory.search({
+          repoPath,
+          query: args.query,
+          topic: args.topic,
+          limit: args.limit,
+        });
+        return ok({ repo_path: repoPath, count: entries.length, entries });
+      }
+      return ok(memory.clear({ repoPath, topic: args.topic }));
     } catch (err) {
       return fail(err);
     }

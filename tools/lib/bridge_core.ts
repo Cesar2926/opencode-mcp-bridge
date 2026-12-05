@@ -289,6 +289,8 @@ interface JobRecord {
   tier: Tier;
   mode: AgentMode;
   timeoutSec: number;
+  contextTopic?: string;
+  useMemory: boolean;
   status: JobStatus;
   modelUsed?: string;
   stdoutSummary: string;
@@ -312,11 +314,28 @@ export interface SpawnInput {
   mode?: AgentMode;
   timeout_sec?: number;
   repo_path?: string;
+  context_topic?: string;
+  use_memory?: boolean;
 }
 
 export interface CatalogProvider {
   getCachedTiersSync(profile: ModelProfile): Record<Tier, string[]> | undefined;
   maybeRefreshInBackground(): void;
+}
+
+export interface MemoryStoreProvider {
+  buildContextBlock(input: {
+    repoPath: string;
+    task: string;
+    topic?: string;
+    maxChars?: number;
+  }): string;
+  save(input: {
+    repoPath: string;
+    topic: string;
+    content: string;
+    source?: string;
+  }): unknown;
 }
 
 export class BridgeService {
@@ -326,6 +345,7 @@ export class BridgeService {
   private readonly breaker: TierCircuitBreaker;
   private readonly maxConcurrent: number;
   private readonly catalog?: CatalogProvider;
+  private readonly memory?: MemoryStoreProvider;
   private activeJobs = 0;
   private readonly waitQueue: Array<() => void> = [];
 
@@ -336,12 +356,14 @@ export class BridgeService {
       now?: () => number;
       maxConcurrent?: number;
       catalog?: CatalogProvider;
+      memory?: MemoryStoreProvider;
     },
   ) {
     this.env = opts?.env ?? process.env;
     this.now = opts?.now ?? Date.now;
     this.breaker = new TierCircuitBreaker(this.now);
     this.catalog = opts?.catalog;
+    this.memory = opts?.memory;
     const parsedMax = Number(this.env.OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS);
     this.maxConcurrent =
       opts?.maxConcurrent ??
@@ -397,6 +419,8 @@ export class BridgeService {
       tier,
       mode,
       timeoutSec,
+      contextTopic: input.context_topic?.trim() || undefined,
+      useMemory: input.use_memory ?? true,
       status: "running",
       stdoutSummary: "",
       applied: false,
@@ -430,6 +454,15 @@ export class BridgeService {
       const cachedTiers = this.catalog?.getCachedTiersSync(profile);
       this.catalog?.maybeRefreshInBackground();
       const models = resolveTierModels(this.env, cachedTiers)[job.tier];
+      const ctx =
+        this.memory && job.useMemory
+          ? this.memory.buildContextBlock({
+              repoPath: job.repoPath,
+              task: job.task,
+              topic: job.contextTopic,
+            })
+          : "";
+      const effectiveTask = ctx ? `${ctx}\n\n## Tarea\n${job.task}` : job.task;
 
       for (let i = 0; i < models.length; i++) {
         const model = this.breaker.pickAvailable(models);
@@ -442,7 +475,7 @@ export class BridgeService {
         const out = await this.executor.run({
           worktreeDir,
           repoPath: job.repoPath,
-          task: job.task,
+          task: effectiveTask,
           model,
           mode: job.mode,
           timeoutMs: job.timeoutSec * 1000,
@@ -473,6 +506,33 @@ export class BridgeService {
           const cap = await capturePatch(worktreeDir, baseRef, jobId);
           job.patchPath = cap.patchPath;
           job.diffStat = cap.diffStat;
+        }
+        if (this.memory && job.useMemory) {
+          const summaryParts = [
+            job.diffStat ? `diff: ${job.diffStat}` : "",
+            job.stdoutSummary,
+          ]
+            .filter(Boolean)
+            .join(" | ");
+          if (summaryParts) {
+            const compact =
+              summaryParts.length > 600
+                ? `${summaryParts.slice(0, 597)}...`
+                : summaryParts;
+            const autoTopic = job.contextTopic
+              ? `${job.contextTopic}:last`
+              : `job:${job.jobId.slice(0, 8)}`;
+            try {
+              this.memory.save({
+                repoPath: job.repoPath,
+                topic: autoTopic,
+                content: compact,
+                source: "subagent",
+              });
+            } catch {
+              // Non-blocking memory persistence
+            }
+          }
         }
         nextStatus = "done";
         return;

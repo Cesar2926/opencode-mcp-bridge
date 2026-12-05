@@ -21,6 +21,7 @@ import {
   computeActiveMultiplier,
   ModelCatalogManager,
 } from "../tools/lib/model_catalog.ts";
+import { SubagentMemoryStore } from "../tools/lib/memory_store.ts";
 
 class MockExecutor implements SessionExecutor {
   calls: SessionRunInput[] = [];
@@ -360,7 +361,7 @@ describe("BridgeService & WorktreeManager", () => {
     ).toThrow(/OPENCODE_BRIDGE_PROFILE/);
   });
 
-  test("7. handshake MCP stdio sin REPO_PATH lista exactamente las 4 herramientas", async () => {
+  test("7. handshake MCP stdio sin REPO_PATH lista exactamente las 5 herramientas", async () => {
     const cleanEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (k !== "REPO_PATH" && v !== undefined) {
@@ -384,6 +385,7 @@ describe("BridgeService & WorktreeManager", () => {
         "get_agent_result",
         "get_model_matrix",
         "spawn_opencode_agent",
+        "subagent_memory",
       ]);
     } finally {
       await client.close();
@@ -636,5 +638,81 @@ describe("BridgeService & WorktreeManager", () => {
     const snap3 = await mgr.getSnapshot({ refresh: true });
     expect(fetchCalls).toBe(2);
     expect(snap3.updatedAt).not.toBe(snap1.updatedAt);
+  });
+
+  test("12. SubagentMemoryStore FTS5 aisla repos, inyecta contexto y auto-guarda resumen", async () => {
+    const repoA = await createTempRepo();
+    const repoB = await createTempRepo();
+    const mem = new SubagentMemoryStore({ dbPath: ":memory:" });
+
+    try {
+      mem.save({
+        repoPath: repoA,
+        topic: "auth-jwt",
+        content: "Usar guard JwtAuthGuard en controllers/auth.ts",
+      });
+      mem.save({
+        repoPath: repoB,
+        topic: "db-prisma",
+        content: "Usar PrismaService solo en repositorios",
+      });
+
+      const hitsA = mem.search({
+        repoPath: repoA,
+        query: '¿Cómo va "auth-jwt" y JwtAuthGuard?!',
+      });
+      expect(hitsA).toHaveLength(1);
+      expect(hitsA[0]?.topic).toBe("auth-jwt");
+      expect(mem.search({ repoPath: repoB, query: "JwtAuthGuard" }).map((e) => e.topic)).not.toContain("auth-jwt");
+
+      const seenPrompts: string[] = [];
+      const svc = new BridgeService(
+        new MockExecutor((input) => {
+          seenPrompts.push(input.task);
+          return { stdout: `hecho-${seenPrompts.length}` };
+        }),
+        { memory: mem },
+      );
+
+      const j1 = await svc.spawnAgent({
+        task: "Implementar endpoint login con JwtAuthGuard",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repoA,
+        context_topic: "auth-jwt",
+      });
+      await waitDone(svc, j1.job_id);
+      expect(seenPrompts[0]).toContain("## Contexto compartido del repositorio");
+      expect(seenPrompts[0]).toContain("JwtAuthGuard");
+
+      // El segundo job recibe el resumen auto-guardado por el primero
+      const j2 = await svc.spawnAgent({
+        task: "Revisar auth-jwt",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repoA,
+        context_topic: "auth-jwt:last",
+      });
+      await waitDone(svc, j2.job_id);
+      expect(seenPrompts[1]).toContain("hecho-1");
+
+      // use_memory: false desactiva la inyección
+      const j3 = await svc.spawnAgent({
+        task: "Sin memoria",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repoA,
+        context_topic: "auth-jwt",
+        use_memory: false,
+      });
+      await waitDone(svc, j3.job_id);
+      expect(seenPrompts[2]).toBe("Sin memoria");
+
+      const cleared = mem.clear({ repoPath: repoA });
+      expect(cleared.deleted).toBeGreaterThanOrEqual(2);
+      expect(mem.search({ repoPath: repoA })).toHaveLength(0);
+    } finally {
+      mem.close();
+    }
   });
 });

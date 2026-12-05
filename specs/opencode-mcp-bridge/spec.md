@@ -18,6 +18,11 @@ Plugin compartible de Antigravity con servidor MCP (`stdio`, Bun/TypeScript) par
   - Precedencia en `resolveTierModels()`: env CSV > caché generado > defaults embebidos.
   - 4.ª herramienta MCP `get_model_matrix(refresh?)` y script `bun run sync-models`.
 
+- **C3 — Memoria táctica SQLite FTS5 y recorte de MCPs en OpenCode (Done):**
+  - Limpieza de MCPs pesados (`codegraph`, `context7`, `engram`, `servers`) en `~/.config/opencode/opencode.json` (respaldo `.bak`).
+  - `tools/lib/memory_store.ts`: almacén `bun:sqlite` + FTS5 en `.cache/memory.db` indexado por `repo_path`, inyección automática ≤1500 chars (`context_topic`, `use_memory`) y auto-guardado compacto ≤600 chars al terminar jobs.
+  - 5.ª herramienta MCP `subagent_memory(action: "save" | "search" | "clear", ...)`.
+
 ## Diferido
 
 - Propagación opt-in de archivos *untracked* no ignorados desde el repo destino al worktree.
