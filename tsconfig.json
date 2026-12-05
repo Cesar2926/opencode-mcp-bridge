@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "moduleResolution": "bundler",
+    "target": "ESNext",
+    "module": "ESNext",
+    "types": ["bun"],
+    "skipLibCheck": true
+  },
+  "include": ["tools/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
+}

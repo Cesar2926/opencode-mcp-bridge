@@ -1,0 +1,14 @@
+{
+  "name": "opencode-mcp-bridge",
+  "displayName": "OpenCode MCP Bridge",
+  "version": "0.1.0",
+  "description": "Puente MCP asíncrono hacia OpenCode en git worktrees aislados por tier (free, fast, reasoning) con parches verificables.",
+  "author": {
+    "name": "César Ostos"
+  },
+  "suggestedPrompts": [
+    "Delega a OpenCode (tier free, readonly) un resumen de este módulo",
+    "Delega a OpenCode (tier fast, worker) la implementación de este cambio con tests",
+    "Consulta a OpenCode (tier reasoning, readonly) la causa raíz de este fallo"
+  ]
+}

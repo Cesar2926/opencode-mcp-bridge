@@ -1,0 +1,20 @@
+# Enrutamiento de tareas con OpenCode MCP Bridge
+
+Usa las herramientas de `opencode-mcp-bridge` para delegar tareas acotadas en worktrees aislados sin bloquear ni saturar el contexto del orquestador.
+
+## Qué NO delegar (hacer directo en Hydrogen / Argon)
+- Decisiones de arquitectura, diseño de contratos o especificaciones.
+- Refactors multiarchivo complejos.
+- Seguridad, autenticación, manejo de datos sensibles o migraciones de esquema.
+- Cambios pequeños o triviales (<~20 líneas en un solo archivo).
+
+## Selección de tier y modo en OpenCode
+- `tier: "free"`, `mode: "readonly"`: lectura, resúmenes de módulos y análisis de código sin mutar archivos.
+- `tier: "free"` o `"fast"`, `mode: "worker"`: ediciones mecánicas acotadas respaldadas por tests automáticos.
+- `tier: "fast"`, `mode: "worker"`: implementación acotada dentro de un slice vertical con verificación.
+- `tier: "reasoning"`, `mode: "readonly" | "worker"`: depuración no trivial o reintento cuando `fast` falló, antes de escalar a Hydrogen/Argon.
+
+## Reglas obligatorias de uso
+1. Pasa siempre `repo_path` con la ruta absoluta de la raíz del workspace actual al llamar a `spawn_opencode_agent`.
+2. Flujo obligatorio: `spawn_opencode_agent` → sondear con `get_agent_result(job_id)` → revisar `diff_stat` y `stdout_summary` → `apply_agent_changes(job_id)`.
+3. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y confirmar que el resultado coincide con lo pedido.

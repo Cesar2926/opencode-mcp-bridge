@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "opencode-mcp-bridge": {
+      "command": "bun",
+      "args": ["run", "tools/opencode_bridge.ts"]
+    }
+  }
+}

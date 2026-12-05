@@ -1,0 +1,469 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+export type Tier = "free" | "fast" | "reasoning";
+export type AgentMode = "readonly" | "worker";
+export type JobStatus = "running" | "done" | "failed" | "rate_limited";
+
+export interface SessionRunInput {
+  worktreeDir: string;
+  repoPath: string;
+  task: string;
+  model: string;
+  mode: AgentMode;
+  timeoutMs: number;
+}
+
+export interface SessionRunOutput {
+  stdout: string;
+  stderr?: string;
+  rateLimited?: boolean;
+  timedOut?: boolean;
+}
+
+export interface SessionExecutor {
+  run(input: SessionRunInput): Promise<SessionRunOutput>;
+}
+
+export const DEFAULT_TIER_MODELS: Record<Tier, readonly string[]> = {
+  free: [
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode/hy4-flash-free",
+  ],
+  fast: [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/qwen3.8-flash",
+    "opencode-go/mimo-v2.6-flash",
+  ],
+  reasoning: [
+    "opencode-go/deepseek-v4-pro",
+    "opencode-go/glm-5.4",
+    "opencode-go/kimi-k3.1-pro",
+    "opencode-go/qwen4-max",
+  ],
+};
+
+const TIER_ENV_KEYS: Record<Tier, string> = {
+  free: "OPENCODE_BRIDGE_FREE_MODELS",
+  fast: "OPENCODE_BRIDGE_FAST_MODELS",
+  reasoning: "OPENCODE_BRIDGE_REASONING_MODELS",
+};
+
+const MAX_STDOUT_CHARS = 4000;
+const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
+
+export function resolveTierModels(
+  env: Record<string, string | undefined> = process.env,
+): Record<Tier, string[]> {
+  const result = {} as Record<Tier, string[]>;
+  for (const tier of ["free", "fast", "reasoning"] as const) {
+    const raw = env[TIER_ENV_KEYS[tier]];
+    const parsed = raw
+      ? raw.split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+    result[tier] = parsed.length > 0 ? parsed : [...DEFAULT_TIER_MODELS[tier]];
+  }
+  return result;
+}
+
+export function detectRateLimit(text?: string): boolean {
+  return Boolean(text && RATE_LIMIT_RE.test(text));
+}
+
+export async function git(
+  args: string[],
+  cwd: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
+}
+
+export async function resolveRepo(
+  repoPath?: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<string> {
+  const candidate = repoPath?.trim() || env.REPO_PATH?.trim();
+  if (!candidate) {
+    throw new Error(
+      "Falta repo_path y no está definido REPO_PATH en el entorno.",
+    );
+  }
+  const inside = await git(
+    ["-C", candidate, "rev-parse", "--is-inside-work-tree"],
+    process.cwd(),
+  );
+  if (inside.code !== 0 || inside.stdout.trim() !== "true") {
+    throw new Error(`La ruta no es un repositorio Git válido: ${candidate}`);
+  }
+  const top = await git(
+    ["-C", candidate, "rev-parse", "--show-toplevel"],
+    process.cwd(),
+  );
+  if (top.code !== 0 || !top.stdout.trim()) {
+    throw new Error(`No se pudo resolver la raíz Git de: ${candidate}`);
+  }
+  return path.resolve(top.stdout.trim());
+}
+
+export class TierCircuitBreaker {
+  private readonly cooldowns = new Map<string, number>();
+
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly cooldownMs = 900_000,
+  ) {}
+
+  pickAvailable(models: readonly string[]): string | undefined {
+    const current = this.now();
+    return models.find((m) => (this.cooldowns.get(m) ?? 0) <= current);
+  }
+
+  markRateLimited(model: string): void {
+    this.cooldowns.set(model, this.now() + this.cooldownMs);
+  }
+}
+
+export async function createWorktree(
+  repoPath: string,
+  jobId: string,
+): Promise<{ worktreeDir: string; baseRef: string }> {
+  const stash = await git(["stash", "create"], repoPath);
+  const baseRef = stash.code === 0 && stash.stdout.trim()
+    ? stash.stdout.trim()
+    : "HEAD";
+  const worktreeDir = path.join(os.tmpdir(), `opencode-wt-${jobId}`);
+  const added = await git(
+    ["worktree", "add", "--detach", worktreeDir, baseRef],
+    repoPath,
+  );
+  if (added.code !== 0) {
+    throw new Error(`git worktree add falló: ${added.stderr.trim()}`);
+  }
+  return { worktreeDir, baseRef };
+}
+
+export async function resetWorktree(
+  worktreeDir: string,
+  baseRef: string,
+): Promise<void> {
+  const reset = await git(["reset", "--hard", baseRef], worktreeDir);
+  if (reset.code !== 0) {
+    throw new Error(`git reset --hard falló: ${reset.stderr.trim()}`);
+  }
+  const clean = await git(["clean", "-fd"], worktreeDir);
+  if (clean.code !== 0) {
+    throw new Error(`git clean -fd falló: ${clean.stderr.trim()}`);
+  }
+}
+
+export async function capturePatch(
+  worktreeDir: string,
+  baseRef: string,
+  jobId: string,
+): Promise<{ patchPath?: string; diffStat: string }> {
+  const add = await git(["add", "-N", "."], worktreeDir);
+  if (add.code !== 0) {
+    throw new Error(`git add -N . falló: ${add.stderr.trim()}`);
+  }
+  const [diff, stat] = await Promise.all([
+    git(["-c", "core.autocrlf=false", "diff", "--binary", baseRef], worktreeDir),
+    git(["-c", "core.autocrlf=false", "diff", "--stat", baseRef], worktreeDir),
+  ]);
+  if (diff.code !== 0) {
+    throw new Error(`git diff falló: ${diff.stderr.trim()}`);
+  }
+  const diffStat = stat.stdout.trim();
+  if (!diff.stdout.trim()) {
+    return { diffStat };
+  }
+  const patchPath = path.join(os.tmpdir(), `opencode-patch-${jobId}.patch`);
+  await Bun.write(patchPath, diff.stdout);
+  return { patchPath, diffStat };
+}
+
+export async function applyPatch(
+  repoPath: string,
+  patchPath: string,
+): Promise<void> {
+  const check = await git(
+    ["-c", "core.autocrlf=false", "apply", "--check", patchPath],
+    repoPath,
+  );
+  if (check.code !== 0) {
+    throw new Error(
+      `git apply --check falló: ${check.stderr.trim() || check.stdout.trim()}`,
+    );
+  }
+  const apply = await git(
+    ["-c", "core.autocrlf=false", "apply", patchPath],
+    repoPath,
+  );
+  if (apply.code !== 0) {
+    throw new Error(
+      `git apply falló: ${apply.stderr.trim() || apply.stdout.trim()}`,
+    );
+  }
+  await fs.unlink(patchPath);
+}
+
+export async function cleanupWorktree(
+  repoPath: string,
+  worktreeDir: string,
+): Promise<void> {
+  for (const delay of [100, 300, 600]) {
+    const res = await git(
+      ["worktree", "remove", "--force", worktreeDir],
+      repoPath,
+    );
+    if (res.code === 0) break;
+    await Bun.sleep(delay);
+  }
+  await fs
+    .rm(worktreeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+    .catch(() => {});
+  await git(["worktree", "prune"], repoPath);
+}
+
+interface JobRecord {
+  jobId: string;
+  repoPath: string;
+  task: string;
+  tier: Tier;
+  mode: AgentMode;
+  timeoutSec: number;
+  status: JobStatus;
+  modelUsed?: string;
+  stdoutSummary: string;
+  stderr?: string;
+  diffStat?: string;
+  patchPath?: string;
+  applied: boolean;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+function truncateSummary(text: string): string {
+  return text.length > MAX_STDOUT_CHARS
+    ? `${text.slice(0, MAX_STDOUT_CHARS - 3)}...`
+    : text;
+}
+
+export interface SpawnInput {
+  task: string;
+  tier?: Tier;
+  mode?: AgentMode;
+  timeout_sec?: number;
+  repo_path?: string;
+}
+
+export class BridgeService {
+  private readonly jobs = new Map<string, JobRecord>();
+  private readonly env: Record<string, string | undefined>;
+  private readonly now: () => number;
+  private readonly breaker: TierCircuitBreaker;
+
+  constructor(
+    private readonly executor: SessionExecutor,
+    opts?: { env?: Record<string, string | undefined>; now?: () => number },
+  ) {
+    this.env = opts?.env ?? process.env;
+    this.now = opts?.now ?? Date.now;
+    this.breaker = new TierCircuitBreaker(this.now);
+  }
+
+  async spawnAgent(input: SpawnInput) {
+    const task = input.task?.trim();
+    if (!task) throw new Error("task debe ser una cadena no vacía.");
+
+    const tier = input.tier ?? "fast";
+    if (!["free", "fast", "reasoning"].includes(tier)) {
+      throw new Error(`tier inválido: ${tier}`);
+    }
+    const mode = input.mode ?? "worker";
+    if (!["readonly", "worker"].includes(mode)) {
+      throw new Error(`mode inválido: ${mode}`);
+    }
+    const timeoutSec = input.timeout_sec ?? 120;
+    if (!Number.isInteger(timeoutSec) || timeoutSec < 10 || timeoutSec > 180) {
+      throw new Error("timeout_sec debe ser un entero entre 10 y 180.");
+    }
+
+    const repoPath = await resolveRepo(input.repo_path, this.env);
+    const jobId = crypto.randomUUID();
+    this.jobs.set(jobId, {
+      jobId,
+      repoPath,
+      task,
+      tier,
+      mode,
+      timeoutSec,
+      status: "running",
+      stdoutSummary: "",
+      applied: false,
+      startedAt: this.now(),
+    });
+
+    void this.runJob(jobId);
+    return {
+      job_id: jobId,
+      status: "running" as const,
+      tier,
+      mode,
+      repo_path: repoPath,
+    };
+  }
+
+  private async runJob(jobId: string): Promise<void> {
+    const job = this.jobs.get(jobId);
+    if (!job) return;
+    let worktreeDir: string | undefined;
+    let nextStatus: JobStatus = "failed";
+
+    try {
+      const created = await createWorktree(job.repoPath, jobId);
+      worktreeDir = created.worktreeDir;
+      const baseRef = created.baseRef;
+      const models = resolveTierModels(this.env)[job.tier];
+
+      for (let i = 0; i < models.length; i++) {
+        const model = this.breaker.pickAvailable(models);
+        if (!model) {
+          nextStatus = "rate_limited";
+          job.stderr = "Todos los modelos del tier están en enfriamiento por cuota.";
+          return;
+        }
+        job.modelUsed = model;
+        const out = await this.executor.run({
+          worktreeDir,
+          repoPath: job.repoPath,
+          task: job.task,
+          model,
+          mode: job.mode,
+          timeoutMs: job.timeoutSec * 1000,
+        });
+
+        if (out.timedOut) {
+          nextStatus = "failed";
+          job.stdoutSummary = truncateSummary(out.stdout ?? "");
+          job.stderr = out.stderr || "Timeout alcanzado.";
+          return;
+        }
+        if (out.rateLimited || detectRateLimit(out.stderr)) {
+          this.breaker.markRateLimited(model);
+          if (job.mode === "worker") {
+            await resetWorktree(worktreeDir, baseRef);
+          }
+          continue;
+        }
+        if (out.stderr) {
+          nextStatus = "failed";
+          job.stdoutSummary = truncateSummary(out.stdout ?? "");
+          job.stderr = out.stderr;
+          return;
+        }
+
+        job.stdoutSummary = truncateSummary(out.stdout ?? "");
+        if (job.mode === "worker") {
+          const cap = await capturePatch(worktreeDir, baseRef, jobId);
+          job.patchPath = cap.patchPath;
+          job.diffStat = cap.diffStat;
+        }
+        nextStatus = "done";
+        return;
+      }
+
+      nextStatus = "rate_limited";
+      job.stderr = "Todos los modelos del tier devolvieron límite de cuota.";
+    } catch (err) {
+      nextStatus = "failed";
+      job.stderr = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (worktreeDir) {
+        await cleanupWorktree(job.repoPath, worktreeDir);
+      }
+      job.status = nextStatus;
+      job.finishedAt = this.now();
+    }
+  }
+
+  getAgentResult(jobId: string) {
+    const job = this.jobs.get(jobId);
+    if (!job) throw new Error(`Job no encontrado: ${jobId}`);
+    return {
+      job_id: job.jobId,
+      status: job.status,
+      ...(job.modelUsed ? { model: job.modelUsed } : {}),
+      stdout_summary: job.stdoutSummary,
+      ...(job.stderr ? { stderr: job.stderr } : {}),
+      ...(job.diffStat !== undefined ? { diff_stat: job.diffStat } : {}),
+      has_patch: Boolean(job.patchPath),
+      applied: job.applied,
+    };
+  }
+
+  async applyAgentChanges(jobId: string) {
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      return { job_id: jobId, applied: false, error: `Job no encontrado: ${jobId}` };
+    }
+    if (job.status !== "done") {
+      return {
+        job_id: jobId,
+        applied: false,
+        error: `El job está en estado '${job.status}', debe ser 'done'.`,
+      };
+    }
+    if (job.mode !== "worker") {
+      return {
+        job_id: jobId,
+        applied: false,
+        error: "No se pueden aplicar cambios de un job en modo 'readonly'.",
+      };
+    }
+    if (job.applied) {
+      return {
+        job_id: jobId,
+        applied: false,
+        error: "Los cambios de este job ya fueron aplicados.",
+      };
+    }
+    if (!job.patchPath) {
+      job.applied = true;
+      return {
+        job_id: jobId,
+        applied: true,
+        message: "No hubo cambios que aplicar.",
+      };
+    }
+
+    try {
+      await applyPatch(job.repoPath, job.patchPath);
+      job.applied = true;
+      job.patchPath = undefined;
+      return {
+        job_id: jobId,
+        applied: true,
+        message: "Parche aplicado limpiamente y archivo temporal eliminado.",
+      };
+    } catch (err) {
+      return {
+        job_id: jobId,
+        applied: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+}

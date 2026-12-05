@@ -1,0 +1,60 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agent": {
+    "subagent-readonly": {
+      "mode": "subagent",
+      "description": "Subagente de solo lectura dentro del worktree temporal.",
+      "permission": {
+        "read": {
+          "*": "allow",
+          "**/.env*": "deny",
+          "**/*.key": "deny",
+          "**/*.pem": "deny"
+        },
+        "glob": "allow",
+        "grep": "allow",
+        "write": "deny",
+        "edit": "deny",
+        "bash": "deny",
+        "shell": "deny",
+        "external_directory": "deny",
+        "question": "deny",
+        "subagent": "deny"
+      }
+    },
+    "subagent-worker": {
+      "mode": "subagent",
+      "description": "Subagente con edición y shell restringidos al worktree temporal.",
+      "permission": {
+        "read": {
+          "*": "allow",
+          "**/.env*": "deny",
+          "**/*.key": "deny",
+          "**/*.pem": "deny"
+        },
+        "glob": "allow",
+        "grep": "allow",
+        "write": "allow",
+        "edit": "allow",
+        "bash": {
+          "*": "allow",
+          "git push*": "deny",
+          "rm -rf*": "deny",
+          "rm -fr*": "deny",
+          "Remove-Item*": "deny",
+          "del /s*": "deny",
+          "rmdir /s*": "deny",
+          "git reset --hard*": "deny",
+          "git clean*": "deny",
+          "ssh*": "deny",
+          "scp*": "deny",
+          "rsync*": "deny",
+          "sftp*": "deny"
+        },
+        "external_directory": "deny",
+        "question": "deny",
+        "subagent": "deny"
+      }
+    }
+  }
+}
