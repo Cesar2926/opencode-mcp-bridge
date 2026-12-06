@@ -28,6 +28,7 @@ import {
   ModelCatalogManager,
 } from "../tools/lib/model_catalog.ts";
 import { SubagentMemoryStore } from "../tools/lib/memory_store.ts";
+import { ModelTelemetryStore } from "../tools/lib/telemetry_store.ts";
 
 class MockExecutor implements SessionExecutor {
   calls: SessionRunInput[] = [];
@@ -1801,5 +1802,233 @@ describe("BridgeService & WorktreeManager", () => {
     const snapExcl = await mgrExcl.getSnapshot();
     expect(goFetches).toBe(3);
     expect(snapExcl.models).toEqual([]);
+  });
+
+  test("25. ModelTelemetryStore registra corridas, ventana 24h, sanitiza NaN y cap de retención", () => {
+    let clock = 1_700_000_000_000;
+    const store = new ModelTelemetryStore({
+      dbPath: ":memory:",
+      now: () => clock,
+    });
+    try {
+      // < 3 corridas -> siempre healthy
+      store.recordRun({ model: "m-a", tier: "fast", status: "ok", durationMs: 100 });
+      store.recordRun({ model: "m-a", tier: "fast", status: "ok", durationMs: 200 });
+      let stats = store.getModelStats();
+      expect(stats["m-a"].totalRuns).toBe(2);
+      expect(stats["m-a"].okRuns).toBe(2);
+      expect(stats["m-a"].failedRuns).toBe(0);
+      expect(stats["m-a"].successRate).toBe(1);
+      expect(stats["m-a"].avgDurationMs).toBe(150);
+      expect(stats["m-a"].healthy).toBe(true);
+
+      // 3 corridas con 66.67% de éxito -> healthy (>= 0.6)
+      store.recordRun({ model: "m-a", tier: "fast", status: "failed", durationMs: 300 });
+      stats = store.getModelStats();
+      expect(stats["m-a"].totalRuns).toBe(3);
+      expect(stats["m-a"].failedRuns).toBe(1);
+      expect(stats["m-a"].successRate).toBe(0.6667);
+      expect(stats["m-a"].avgDurationMs).toBe(200);
+      expect(stats["m-a"].healthy).toBe(true);
+
+      // >= 3 corridas con < 60% de éxito -> degradado
+      store.recordRun({ model: "m-b", tier: "free", status: "failed", durationMs: 50 });
+      store.recordRun({ model: "m-b", tier: "free", status: "rate_limited", durationMs: 50 });
+      store.recordRun({ model: "m-b", tier: "free", status: "timed_out", durationMs: 50 });
+      store.recordRun({ model: "m-d", tier: "free", status: "failed", durationMs: 40 });
+      store.recordRun({ model: "m-d", tier: "free", status: "failed", durationMs: 40 });
+      store.recordRun({ model: "m-d", tier: "free", status: "failed", durationMs: 40 });
+      stats = store.getModelStats();
+      expect(stats["m-b"].okRuns).toBe(0);
+      expect(stats["m-b"].rateLimitedRuns).toBe(1);
+      expect(stats["m-b"].timedOutRuns).toBe(1);
+      expect(stats["m-b"].successRate).toBe(0);
+      expect(stats["m-b"].healthy).toBe(false);
+      expect(stats["m-d"].healthy).toBe(false);
+      expect(store.isHealthy("m-b")).toBe(false);
+      expect(store.isHealthy("m-a")).toBe(true);
+      expect(store.isHealthy("desconocido")).toBe(true);
+
+      // orderByHealth: orden estable, degradados al final en su orden relativo
+      expect(store.orderByHealth(["m-b", "m-a", "m-d", "m-c"])).toEqual([
+        "m-a",
+        "m-c",
+        "m-b",
+        "m-d",
+      ]);
+
+      // Umbrales personalizados
+      const strict = store.getModelStats({ minRuns: 2, minSuccessRate: 0.8 });
+      expect(strict["m-a"].healthy).toBe(false);
+
+      // durationMs: NaN se sanitiza a 0 sin romper restricción NOT NULL
+      store.recordRun({ model: "m-nan", tier: "free", status: "ok", durationMs: Number.NaN });
+      expect(store.getModelStats()["m-nan"].avgDurationMs).toBe(0);
+
+      // Ventana deslizante 24h: al pasar 24h, los fallos antiguos expiran y m-b se recupera
+      clock += 24 * 3_600_000 + 1;
+      expect(store.getModelStats()["m-b"]).toBeUndefined();
+      expect(store.isHealthy("m-b")).toBe(true);
+      expect(store.orderByHealth(["m-b", "m-other"])).toEqual(["m-b", "m-other"]);
+
+      // Cap de retención: solo sobreviven los últimos maxRows registros
+      const capped = new ModelTelemetryStore({ dbPath: ":memory:", maxRows: 10 });
+      for (let i = 0; i < 25; i++) {
+        capped.recordRun({ model: `m-${i}`, tier: "fast", status: "ok", durationMs: 1 });
+      }
+      const kept = capped.getModelStats();
+      expect(Object.keys(kept)).toHaveLength(10);
+      expect(kept["m-14"]).toBeUndefined();
+      expect(kept["m-15"].totalRuns).toBe(1);
+      expect(kept["m-24"].totalRuns).toBe(1);
+
+      // clear() borra todo
+      expect(capped.clear()).toEqual({ deleted: 10 });
+      expect(capped.getModelStats()).toEqual({});
+      capped.close();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("26. BridgeService con telemetría: prioriza sano, es no bloqueante y no ensucia salud en 401/403", async () => {
+    const repo = await createTempRepo();
+    let clock = 1_000_000;
+    const store = new ModelTelemetryStore({
+      dbPath: ":memory:",
+      now: () => clock,
+    });
+    try {
+      // 2 fallos previos -> m1 aún healthy (< minRuns = 3)
+      store.recordRun({ model: "m1", tier: "free", status: "failed", durationMs: 10 });
+      store.recordRun({ model: "m1", tier: "free", status: "failed", durationMs: 10 });
+      expect(store.isHealthy("m1")).toBe(true);
+
+      const exec = new MockExecutor(async (input) => {
+        if (input.model === "m1") {
+          return { stdout: "", stderr: "HTTP 429 Too Many Requests", rateLimited: true };
+        }
+        return { stdout: "ok desde fallback" };
+      });
+      const svc = new BridgeService(exec, {
+        env: { OPENCODE_BRIDGE_FREE_MODELS: "m1,m2" },
+        now: () => clock,
+        telemetry: store,
+      });
+
+      // Job 1: m1 se intenta primero (aún healthy), agota cuota -> rate_limited
+      // en telemetría; m2 tiene éxito -> ok
+      const j1 = await svc.spawnAgent({
+        task: "primera corrida",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+      });
+      const r1 = await waitDone(svc, j1.job_id);
+      expect(r1.status).toBe("done");
+      expect(exec.calls.map((c) => c.model)).toEqual(["m1", "m2"]);
+      expect(r1.model).toBe("m2");
+
+      const stats = store.getModelStats();
+      expect(stats["m1"].totalRuns).toBe(3);
+      expect(stats["m1"].failedRuns).toBe(2);
+      expect(stats["m1"].rateLimitedRuns).toBe(1);
+      expect(stats["m1"].okRuns).toBe(0);
+      expect(stats["m1"].successRate).toBe(0);
+      expect(stats["m1"].healthy).toBe(false);
+      expect(stats["m2"].totalRuns).toBe(1);
+      expect(stats["m2"].okRuns).toBe(1);
+      expect(stats["m2"].successRate).toBe(1);
+      expect(stats["m2"].healthy).toBe(true);
+      expect(stats["m2"].avgDurationMs).toBeGreaterThanOrEqual(0);
+
+      // Job 2: el cooldown del breaker ya expiró, pero m1 está degradado por
+      // telemetría -> el fallback sano m2 se intenta primero
+      clock += 900_001;
+      const callsBefore = exec.calls.length;
+      const j2 = await svc.spawnAgent({
+        task: "segunda corrida",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+      });
+      const r2 = await waitDone(svc, j2.job_id);
+      expect(r2.status).toBe("done");
+      expect(exec.calls.slice(callsBefore).map((c) => c.model)).toEqual(["m2"]);
+      expect(r2.model).toBe("m2");
+      expect(store.isHealthy("m1")).toBe(false);
+
+      // Si orderByHealth() lanza error, el job continúa sin bloquearse
+      const svcBrokenTel = new BridgeService(
+        new MockExecutor(() => ({ stdout: "ok sin telemetria" })),
+        {
+          env: { OPENCODE_BRIDGE_FREE_MODELS: "m1,m2" },
+          telemetry: {
+            recordRun: () => {
+              throw new Error("sqlite locked");
+            },
+            orderByHealth: () => {
+              throw new Error("sqlite busy");
+            },
+          },
+        },
+      );
+      const jBroken = await svcBrokenTel.spawnAgent({
+        task: "telemetria rota",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+      });
+      const rBroken = await waitDone(svcBrokenTel, jBroken.job_id);
+      expect(rBroken.status).toBe("done");
+      expect(rBroken.model).toBe("m1");
+
+      // Un downgrade 403 Go->free en modo auto NO registra fallo para el modelo Go
+      const goStore = new ModelTelemetryStore({ dbPath: ":memory:" });
+      try {
+        const goCatalog = {
+          getEffectiveProfileSync: () => "go" as const,
+          getCachedTiersSync: (profile: "free" | "go") =>
+            profile === "go"
+              ? {
+                  free: ["opencode/free-fb"],
+                  fast: ["opencode-go/go-main"],
+                  reasoning: ["opencode-go/go-main"],
+                }
+              : {
+                  free: ["opencode/free-fb"],
+                  fast: ["opencode/free-fb"],
+                  reasoning: ["opencode/free-fb"],
+                },
+          maybeRefreshInBackground: () => {},
+          notifyGoAuthFailure: () => {},
+        };
+        const svcGoAuth = new BridgeService(
+          new MockExecutor((input) => {
+            if (input.model.startsWith("opencode-go/")) {
+              return { stdout: "", stderr: "403 provider.auth: Go required" };
+            }
+            return { stdout: "ok-free" };
+          }),
+          { env: {}, catalog: goCatalog, telemetry: goStore },
+        );
+        const jGo = await svcGoAuth.spawnAgent({
+          task: "downgrade no ensucia go",
+          tier: "fast",
+          mode: "readonly",
+          repo_path: repo,
+        });
+        const rGo = await waitDone(svcGoAuth, jGo.job_id);
+        expect(rGo.status).toBe("done");
+        expect(rGo.model).toBe("opencode/free-fb");
+        const goStats = goStore.getModelStats();
+        expect(goStats["opencode-go/go-main"]).toBeUndefined();
+        expect(goStats["opencode/free-fb"].okRuns).toBe(1);
+      } finally {
+        goStore.close();
+      }
+    } finally {
+      store.close();
+    }
   });
 });

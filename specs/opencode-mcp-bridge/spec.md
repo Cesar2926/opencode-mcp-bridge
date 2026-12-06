@@ -23,7 +23,10 @@ Plugin compartible de Antigravity con servidor MCP (`stdio`, Bun/TypeScript) par
   - `tools/lib/memory_store.ts`: almacén `bun:sqlite` + FTS5 en `.cache/memory.db` indexado por `repo_path`, inyección automática ≤1500 chars (`context_topic`, `use_memory`) y auto-guardado compacto ≤600 chars al terminar jobs.
   - 5.ª herramienta MCP `subagent_memory(action: "save" | "search" | "clear", ...)`.
 
+- **C4 — Telemetría SQLite local y ordenamiento por salud (Done):**
+  - `tools/lib/telemetry_store.ts` (`ModelTelemetryStore` sobre `bun:sqlite` en `.cache/telemetry.db` o `$PLUGIN_DATA/telemetry.db`, retención de 500 registros, ventana deslizante de 24 h).
+  - Registro no bloqueante por intento en `BridgeService`, reordenamiento por salud (`< 3` corridas → sano; `>= 3` → `successRate >= 0.6`, excluyendo downgrades `401`/`403` Go→free) y exposición de `telemetry` en `get_model_matrix`.
+
 ## Diferido
 
 - Propagación opt-in de archivos *untracked* no ignorados desde el repo destino al worktree.
-- Log TSV local de métricas de latencia y fallback por tier.

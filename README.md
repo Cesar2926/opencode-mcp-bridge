@@ -64,7 +64,7 @@ Cada worktree temporal hereda `HEAD`, cambios trackeados locales (`git stash cre
 | `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`, ampliable hasta `600` con `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC`), `repo_path?`, `context_topic?`, `use_memory?`, `require_zdr?`, `exclude_family?` | Crea un `git worktree` temporal, inyecta contexto táctico si aplica, filtra por ZDR/familia y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
 | `get_agent_result` | `job_id`, `wait_sec?` (`0..60`), `include_diff?` (`boolean`) | Devuelve `status`, `model`, `stdout_summary` (≤4000 chars), `diff_stat`, `diff_preview?` (≤8000 chars si `include_diff: true`), `has_patch` y `applied`; con `wait_sec > 0` espera al finalizar o vencer el intervalo (long-poll). |
 | `apply_agent_changes` | `job_id` | Valida con `git apply --check`, aplica el parche sobre el repo del job y elimina el `.patch` temporal. |
-| `get_model_matrix` | `refresh?` (`boolean`) | Devuelve cascadas eficientes por perfil, variables generadas, cooldowns activos y la matriz de decisión. |
+| `get_model_matrix` | `refresh?` (`boolean`) | Devuelve cascadas eficientes por perfil, variables generadas, cooldowns activos, telemetría local (`telemetry`: salud y latencia por modelo) y la matriz de decisión. |
 | `subagent_memory` | `action` (`save` \| `search` \| `clear`), `repo_path?`, `topic?`, `content?`, `query?`, `limit?` | Memoria táctica compartida por repo en `bun:sqlite` FTS5 (`.cache/memory.db`) sin añadir esquemas MCP al subagente. |
 
 ## Variables de entorno opcionales
@@ -100,7 +100,7 @@ Para forzar un perfil manualmente (por ejemplo al activar o depurar **OpenCode G
 
 ## Verificación y catálogo de modelos
 
-El servidor refresca de forma perezosa (TTL 6 h) la lista local de `opencode models` cruzada con `models.opencode.ai` (y fallback heurístico sin red), escribiendo `.cache/catalog.json`, `.cache/models.env`, `.cache/model-matrix.md` y `.cache/memory.db` (o bajo `$PLUGIN_DATA` si está definido). Los overrides `OPENCODE_BRIDGE_*_MODELS` siempre tienen prioridad sobre el catálogo generado.
+El servidor refresca de forma perezosa (TTL 6 h) la lista local de `opencode models` cruzada con `models.opencode.ai` (y fallback heurístico sin red), escribiendo `.cache/catalog.json`, `.cache/models.env`, `.cache/model-matrix.md`, `.cache/memory.db` y `.cache/telemetry.db` (o bajo `$PLUGIN_DATA` si está definido). Los overrides `OPENCODE_BRIDGE_*_MODELS` siempre tienen prioridad sobre el catálogo generado, y `ModelTelemetryStore` reordena dinámicamente los modelos degradados al final de la cascada usando una ventana deslizante de 24 h (cap de 500 registros).
 
 ```bash
 bun run sync-models
