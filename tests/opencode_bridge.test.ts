@@ -11,12 +11,17 @@ import {
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
   git,
+  resolveMaxTimeoutSec,
   resolveTierModels,
   type SessionExecutor,
   type SessionRunInput,
   type SessionRunOutput,
 } from "../tools/lib/bridge_core.ts";
-import { parseCliNdjson } from "../tools/lib/cli_executor.ts";
+import {
+  buildCliArgs,
+  CliSessionExecutor,
+  parseCliNdjson,
+} from "../tools/lib/cli_executor.ts";
 import {
   classifyModels,
   computeActiveMultiplier,
@@ -1056,5 +1061,149 @@ describe("BridgeService & WorktreeManager", () => {
     } finally {
       mem.close();
     }
+  });
+
+  test("17. buildCliArgs omite task de argv y respeta readonly vs worker (--auto)", () => {
+    const task = 'tarea "con comillas"\ny saltos de linea';
+    const readonlyArgs = buildCliArgs({ mode: "readonly", model: "m-1" });
+    expect(readonlyArgs).toEqual([
+      "opencode",
+      "run",
+      "--standalone",
+      "--format",
+      "json",
+      "--agent",
+      "subagent-readonly",
+      "-m",
+      "m-1",
+    ]);
+    expect(readonlyArgs).not.toContain(task);
+    expect(readonlyArgs).not.toContain("--auto");
+
+    const workerArgs = buildCliArgs({ mode: "worker", model: "m-2" });
+    expect(workerArgs).toContain("--auto");
+    expect(workerArgs.filter((a) => a === "--auto")).toHaveLength(1);
+    expect(workerArgs[workerArgs.indexOf("--agent") + 1]).toBe(
+      "subagent-worker",
+    );
+    expect(workerArgs).not.toContain(task);
+    expect(workerArgs.lastIndexOf(task)).toBe(-1);
+
+    // Incluso pasando task dentro del input, nunca llega a argv
+    const withTask = buildCliArgs({
+      mode: "readonly",
+      model: "m-3",
+      task,
+    } as SessionRunInput);
+    expect(withTask).not.toContain(task);
+
+    // commandPrefix reemplaza el binario por defecto
+    const prefixed = buildCliArgs(
+      { mode: "worker", model: "m-4" },
+      ["custom-bin", "arg1"],
+    );
+    expect(prefixed.slice(0, 2)).toEqual(["custom-bin", "arg1"]);
+    expect(prefixed).toContain("--auto");
+  });
+
+  test("18. CliSessionExecutor envia prompt multilinea >10000 chars por stdin como NDJSON", async () => {
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-cli-stdin-"));
+    tempDirs.push(workDir);
+
+    const bunScript = path.join(workDir, "echo_task.ts");
+    await Bun.write(
+      bunScript,
+      [
+        "const task = await new Response(Bun.stdin.stream()).text();",
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: task } }));',
+      ].join("\n"),
+    );
+
+    const executor = new CliSessionExecutor([process.execPath, bunScript]);
+    const task = [
+      'Primera linea "con comillas dobles" y \'simples\'',
+      "Segunda linea con barra invertida \\ y tabulacion\ttab",
+      "x".repeat(10240),
+      "Última línea con acentos: ñáéíóú",
+    ].join("\n");
+    expect(task.length).toBeGreaterThan(10000);
+
+    const out = await executor.run({
+      worktreeDir: workDir,
+      repoPath: workDir,
+      task,
+      model: "test-model",
+      mode: "readonly",
+      timeoutMs: 15_000,
+    });
+
+    expect(out.timedOut).toBeFalsy();
+    expect(out.stderr).toBeUndefined();
+    // El stdout es NDJSON con el task exacto, comillas y saltos de linea intactos
+    expect(out.stdout).toBe(task);
+    expect(parseCliNdjson(JSON.stringify({
+      type: "text",
+      part: { messageID: "m1", text: out.stdout },
+    })).text).toBe(task);
+  });
+
+  test("19. OPENCODE_BRIDGE_MAX_TIMEOUT_SEC amplía timeout_sec, rechaza valores fuera de rango y usa 180 por defecto", async () => {
+    expect(resolveMaxTimeoutSec({})).toBe(180);
+    expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" })).toBe(300);
+    expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "  240  " })).toBe(240);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "abc" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "601" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "5" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "10.5" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+
+    const repo = await createTempRepo();
+
+    // Con max 300, timeout_sec: 240 es válido y el job corre
+    const svcWide = new BridgeService(new MockExecutor(() => ({ stdout: "ok" })), {
+      env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" },
+    });
+    const jWide = await svcWide.spawnAgent({
+      task: "timeout ampliado",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      timeout_sec: 240,
+    });
+    const rWide = await waitDone(svcWide, jWide.job_id);
+    expect(rWide.status).toBe("done");
+
+    // Rechaza timeout_sec > 300
+    await expect(
+      svcWide.spawnAgent({
+        task: "demasiado largo",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        timeout_sec: 301,
+      }),
+    ).rejects.toThrow(/entre 10 y 300/);
+
+    // Sin la variable, el maximo sigue siendo 180
+    const svcDefault = new BridgeService(
+      new MockExecutor(() => ({ stdout: "ok" })),
+      { env: {} },
+    );
+    await expect(
+      svcDefault.spawnAgent({
+        task: "sin variable",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        timeout_sec: 181,
+      }),
+    ).rejects.toThrow(/entre 10 y 180/);
   });
 });
