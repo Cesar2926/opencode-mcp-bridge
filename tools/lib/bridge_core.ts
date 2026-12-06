@@ -77,6 +77,17 @@ const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
 const AUTH_ERROR_RE =
   /\b401\b|\b403\b|provider\.auth|subscription|invalid credential|unauthorized/i;
 
+export function parseBoolEnv(raw?: string): boolean {
+  return ["1", "true"].includes(raw?.trim().toLowerCase() ?? "");
+}
+
+export function parseCsvEnv(raw?: string): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function detectAuthError(text?: string): boolean {
   return Boolean(text && AUTH_ERROR_RE.test(text));
 }
@@ -130,6 +141,22 @@ export function resolveTierModels(
 
 export function detectRateLimit(text?: string): boolean {
   return Boolean(text && RATE_LIMIT_RE.test(text));
+}
+
+export function resolveMaxTimeoutSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.OPENCODE_BRIDGE_MAX_TIMEOUT_SEC;
+  if (raw === undefined || raw.trim() === "") {
+    return 180;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 10 || parsed > 600) {
+    throw new Error(
+      `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC inválido: "${raw}". Debe ser un entero entre 10 y 600.`,
+    );
+  }
+  return parsed;
 }
 
 export async function git(
@@ -443,35 +470,46 @@ export interface CatalogProvider {
 }
 
 /**
- * Aplica filtros de privacidad ZDR y exclusión por familia/tokens sobre la
- * lista de candidatos de un tier. Los modelos sin entrada en catálogo pasan
- * intactos (no hay evidencia para excluirlos).
+ * Aplica filtros de privacidad ZDR, exclusión por familia/tokens y lista
+ * negra de modelos sobre los candidatos de un tier. `requireZdr` opera en
+ * modo fail-closed: exige `zdr: true` explícito en el catálogo.
  */
 export function filterCandidateModels(
   models: readonly string[],
   entries: readonly CatalogModelSummary[],
-  opts?: { requireZdr?: boolean; excludeFamily?: string },
+  opts?: {
+    requireZdr?: boolean;
+    excludeFamily?: string;
+    excludeModels?: readonly string[];
+  },
 ): string[] {
   const requireZdr = opts?.requireZdr === true;
   const excludeFamily = opts?.excludeFamily?.trim().toLowerCase() || "";
-  if (!requireZdr && !excludeFamily) return [...models];
+  const excludeSet = new Set(
+    (opts?.excludeModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean),
+  );
+  if (!requireZdr && !excludeFamily && excludeSet.size === 0) {
+    return [...models];
+  }
 
   const byModel = new Map<string, CatalogModelSummary>();
   for (const entry of entries) {
     const full = entry.model.trim().toLowerCase();
     if (!full) continue;
     byModel.set(full, entry);
-    const slash = full.indexOf("/");
-    if (slash !== -1) byModel.set(full.slice(slash + 1), entry);
   }
 
   return models.filter((m) => {
     const lower = m.trim().toLowerCase();
+    const slash = lower.indexOf("/");
+    const idPart = slash !== -1 ? lower.slice(slash + 1) : lower;
+    if (excludeSet.has(lower) || excludeSet.has(idPart)) return false;
+
     const entry = byModel.get(lower);
-    if (requireZdr && entry?.zdr === false) return false;
+    if (requireZdr && entry?.zdr !== true) return false;
     if (excludeFamily) {
       const family = entry?.family?.toLowerCase() ?? "";
-      if (family.includes(excludeFamily) || lower.includes(excludeFamily)) {
+      if (family.includes(excludeFamily) || idPart.includes(excludeFamily)) {
         return false;
       }
     }
@@ -561,9 +599,16 @@ export class BridgeService {
     if (!["readonly", "worker"].includes(mode)) {
       throw new Error(`mode inválido: ${mode}`);
     }
-    const timeoutSec = input.timeout_sec ?? 120;
-    if (!Number.isInteger(timeoutSec) || timeoutSec < 10 || timeoutSec > 180) {
-      throw new Error("timeout_sec debe ser un entero entre 10 y 180.");
+    const maxTimeoutSec = resolveMaxTimeoutSec(this.env);
+    const timeoutSec = input.timeout_sec ?? Math.min(120, maxTimeoutSec);
+    if (
+      !Number.isInteger(timeoutSec) ||
+      timeoutSec < 10 ||
+      timeoutSec > maxTimeoutSec
+    ) {
+      throw new Error(
+        `timeout_sec debe ser un entero entre 10 y ${maxTimeoutSec}.`,
+      );
     }
 
     const repoPath = await resolveRepo(input.repo_path, this.env);
@@ -617,9 +662,12 @@ export class BridgeService {
       const cachedTiers = this.catalog?.getCachedTiersSync(profile);
       this.catalog?.maybeRefreshInBackground();
       const catalogEntries = this.catalog?.getModelEntriesSync?.() ?? [];
+      const envRequireZdr = parseBoolEnv(this.env.OPENCODE_BRIDGE_REQUIRE_ZDR);
+      const envExcludeModels = parseCsvEnv(this.env.OPENCODE_BRIDGE_EXCLUDE_MODELS);
       const filters = {
-        requireZdr: job.require_zdr,
+        requireZdr: job.require_zdr === true || envRequireZdr,
         excludeFamily: job.exclude_family,
+        excludeModels: envExcludeModels,
       };
       let models = filterCandidateModels(
         resolveTierModels(this.env, cachedTiers, profile)[job.tier],
@@ -630,7 +678,7 @@ export class BridgeService {
         nextStatus = "failed";
         job.stderr =
           `Filtros de privacidad descartaron todos los candidatos del tier '${job.tier}' ` +
-          `(require_zdr=${job.require_zdr === true ? "true" : "false"}, ` +
+          `(require_zdr=${filters.requireZdr ? "true" : "false"}, ` +
           `exclude_family='${job.exclude_family ?? ""}'). Job abortado sin ejecutar el subagente.`;
         return;
       }
@@ -700,8 +748,8 @@ export class BridgeService {
               nextStatus = "failed";
               job.stderr =
                 `Tras el downgrade a free, ningún candidato cumple los filtros ` +
-                `(require_zdr=${job.require_zdr === true ? "true" : "false"}, ` +
-                `exclude_family='${job.exclude_family ?? ""}'). Job abortado sin loop infinito.`;
+                `(require_zdr=${filters.requireZdr ? "true" : "false"}, ` +
+                `exclude_family='${job.exclude_family ?? ""}'). Job abortado.`;
               return;
             }
             i = -1;

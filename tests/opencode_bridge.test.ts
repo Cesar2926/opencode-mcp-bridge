@@ -11,12 +11,17 @@ import {
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
   git,
+  resolveMaxTimeoutSec,
   resolveTierModels,
   type SessionExecutor,
   type SessionRunInput,
   type SessionRunOutput,
 } from "../tools/lib/bridge_core.ts";
-import { parseCliNdjson } from "../tools/lib/cli_executor.ts";
+import {
+  buildCliArgs,
+  CliSessionExecutor,
+  parseCliNdjson,
+} from "../tools/lib/cli_executor.ts";
 import {
   classifyModels,
   computeActiveMultiplier,
@@ -1058,7 +1063,171 @@ describe("BridgeService & WorktreeManager", () => {
     }
   });
 
-  test("17. computeActiveMultiplier soporta when.date (gte/gt/lt/lte como YYYY-MM-DD)", () => {
+  test("17. buildCliArgs omite task de argv y respeta readonly vs worker (--auto)", () => {
+    const task = 'tarea "con comillas"\ny saltos de linea';
+    const readonlyArgs = buildCliArgs({ mode: "readonly", model: "m-1" });
+    expect(readonlyArgs).toEqual([
+      "opencode",
+      "run",
+      "--standalone",
+      "--format",
+      "json",
+      "--agent",
+      "subagent-readonly",
+      "-m",
+      "m-1",
+    ]);
+    expect(readonlyArgs).not.toContain(task);
+    expect(readonlyArgs).not.toContain("--auto");
+
+    const workerArgs = buildCliArgs({ mode: "worker", model: "m-2" });
+    expect(workerArgs).toContain("--auto");
+    expect(workerArgs.filter((a) => a === "--auto")).toHaveLength(1);
+    expect(workerArgs[workerArgs.indexOf("--agent") + 1]).toBe(
+      "subagent-worker",
+    );
+    expect(workerArgs).not.toContain(task);
+    expect(workerArgs.lastIndexOf(task)).toBe(-1);
+
+    // Incluso pasando task dentro del input, nunca llega a argv
+    const withTask = buildCliArgs({
+      mode: "readonly",
+      model: "m-3",
+      task,
+    } as SessionRunInput);
+    expect(withTask).not.toContain(task);
+
+    // commandPrefix reemplaza el binario por defecto
+    const prefixed = buildCliArgs(
+      { mode: "worker", model: "m-4" },
+      ["custom-bin", "arg1"],
+    );
+    expect(prefixed.slice(0, 2)).toEqual(["custom-bin", "arg1"]);
+    expect(prefixed).toContain("--auto");
+  });
+
+  test("18. CliSessionExecutor envia prompt multilinea >10000 chars por stdin como NDJSON", async () => {
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-cli-stdin-"));
+    tempDirs.push(workDir);
+
+    const bunScript = path.join(workDir, "echo_task.ts");
+    await Bun.write(
+      bunScript,
+      [
+        "const task = await new Response(Bun.stdin.stream()).text();",
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: task } }));',
+      ].join("\n"),
+    );
+
+    const executor = new CliSessionExecutor([process.execPath, bunScript]);
+    const task = [
+      'Primera linea "con comillas dobles" y \'simples\'',
+      "Segunda linea con barra invertida \\ y tabulacion\ttab",
+      "x".repeat(10240),
+      "Última línea con acentos: ñáéíóú",
+    ].join("\n");
+    expect(task.length).toBeGreaterThan(10000);
+
+    const out = await executor.run({
+      worktreeDir: workDir,
+      repoPath: workDir,
+      task,
+      model: "test-model",
+      mode: "readonly",
+      timeoutMs: 15_000,
+    });
+
+    expect(out.timedOut).toBeFalsy();
+    expect(out.stderr).toBeUndefined();
+    // El stdout es NDJSON con el task exacto, comillas y saltos de linea intactos
+    expect(out.stdout).toBe(task);
+  });
+
+  test("19. OPENCODE_BRIDGE_MAX_TIMEOUT_SEC amplía timeout_sec, rechaza valores fuera de rango y usa 180 por defecto", async () => {
+    expect(resolveMaxTimeoutSec({})).toBe(180);
+    expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" })).toBe(300);
+    expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "  240  " })).toBe(240);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "abc" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "601" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "5" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+    expect(() =>
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "10.5" }),
+    ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
+
+    const repo = await createTempRepo();
+
+    // Con max 300, timeout_sec: 240 es válido y el job corre
+    const svcWide = new BridgeService(new MockExecutor(() => ({ stdout: "ok" })), {
+      env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" },
+    });
+    const jWide = await svcWide.spawnAgent({
+      task: "timeout ampliado",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      timeout_sec: 240,
+    });
+    const rWide = await waitDone(svcWide, jWide.job_id);
+    expect(rWide.status).toBe("done");
+
+    // Rechaza timeout_sec > 300
+    await expect(
+      svcWide.spawnAgent({
+        task: "demasiado largo",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        timeout_sec: 301,
+      }),
+    ).rejects.toThrow(/entre 10 y 300/);
+
+    // Sin la variable, el maximo sigue siendo 180
+    const svcDefault = new BridgeService(
+      new MockExecutor(() => ({ stdout: "ok" })),
+      { env: {} },
+    );
+    await expect(
+      svcDefault.spawnAgent({
+        task: "sin variable",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        timeout_sec: 181,
+      }),
+    ).rejects.toThrow(/entre 10 y 180/);
+
+    // Con max < 120 (ej. 60), omitir timeout_sec acota el default a 60s
+    const execCap = new MockExecutor(() => ({ stdout: "ok" }));
+    const svcCap = new BridgeService(execCap, {
+      env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "60" },
+    });
+    const jCap = await svcCap.spawnAgent({
+      task: "default acotado",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const rCap = await waitDone(svcCap, jCap.job_id);
+    expect(rCap.status).toBe("done");
+    expect(execCap.calls[0]?.timeoutMs).toBe(60_000);
+    await expect(
+      svcCap.spawnAgent({
+        task: "sobre max 60",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        timeout_sec: 61,
+      }),
+    ).rejects.toThrow(/entre 10 y 60/);
+  });
+
+  test("20. computeActiveMultiplier soporta when.date (gte/gt/lt/lte como YYYY-MM-DD)", () => {
     const gte = [{ factor: 3, when: { date: { gte: "2026-12-01" } } }];
     expect(computeActiveMultiplier(gte, new Date("2026-12-01T00:00:00Z"))).toBe(3);
     expect(computeActiveMultiplier(gte, new Date("2026-12-05T10:30:00Z"))).toBe(3);
@@ -1094,12 +1263,13 @@ describe("BridgeService & WorktreeManager", () => {
     ).toBe(1);
   });
 
-  test("18. classifyModels: metadata Go (family/zdr/training/cuota), requireZdr y excludeModels", () => {
+  test("21. classifyModels: metadata Go (family/zdr/training/cuota), fail-closed ZDR, excludeModels y tabla Markdown", () => {
     const local = [
       "opencode-go/model-a",
       "opencode-go/model-b",
       "opencode-go/model-c",
       "opencode-go/model-d",
+      "opencode-go/model-e",
     ];
     const remote = {
       "opencode-go": {
@@ -1136,6 +1306,13 @@ describe("BridgeService & WorktreeManager", () => {
             go: { family: "kimi", zdr: true, training: true },
           },
           "model-d": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+          },
+          // model-e sin metadata ZDR (zdr: undefined)
+          "model-e": {
             status: "active",
             limit: { context: 200000 },
             capabilities: { tools: { supported: true }, reasoning: { supported: true } },
@@ -1190,7 +1367,7 @@ describe("BridgeService & WorktreeManager", () => {
     });
     expect(withContrib.models.map((m) => m.id)).toContain("model-c");
 
-    // requireZdr excluye zdr === false
+    // requireZdr fail-closed: excluye zdr === false (model-b) y zdr === undefined (model-e)
     const zdrOnly = classifyModels(local, remote, {
       nowUtc: new Date("2026-12-07T15:00:00Z"),
       profile: "go",
@@ -1199,7 +1376,9 @@ describe("BridgeService & WorktreeManager", () => {
     });
     const zdrIds = zdrOnly.models.map((m) => m.id);
     expect(zdrIds).not.toContain("model-b");
+    expect(zdrIds).not.toContain("model-e");
     expect(zdrIds).toContain("model-a");
+    expect(zdrIds).toContain("model-d");
 
     // excludeModels por full o por id, case-insensitive
     const excluded = classifyModels(local, remote, {
@@ -1213,13 +1392,35 @@ describe("BridgeService & WorktreeManager", () => {
     expect(exIds).not.toContain("model-d");
     expect(exIds).toContain("model-b");
 
-    // La matriz incluye la columna ZDR y Cuota %/1M cuando existe quotaCostPct
+    // La tabla Markdown tiene el mismo número de columnas en cabecera, separador y filas
+    const countCols = (line: string) =>
+      line.split("|").filter((c) => c.trim().length > 0).length;
+    const nivelCLines = (md: string) =>
+      md.split("## Nivel C")[1]!.trim().split("\n").slice(1);
+
     expect(snap.matrixMarkdown).toContain("ZDR");
     expect(snap.matrixMarkdown).toContain("Cuota %/1M");
     expect(snap.matrixMarkdown).toContain("1.75%");
+    const quotaTable = nivelCLines(snap.matrixMarkdown);
+    expect(countCols(quotaTable[0]!)).toBe(9);
+    expect(countCols(quotaTable[1]!)).toBe(9);
+    expect(countCols(quotaTable[2]!)).toBe(9);
+
+    // Sin quotaCostPct (perfil free) y con catálogo vacío: todas las líneas miden 8 columnas
+    const freeSnap = classifyModels(["opencode/hy4-flash-free"], null, { profile: "free" });
+    const freeTable = nivelCLines(freeSnap.matrixMarkdown);
+    expect(countCols(freeTable[0]!)).toBe(8);
+    expect(countCols(freeTable[1]!)).toBe(8);
+    expect(countCols(freeTable[2]!)).toBe(8);
+
+    const emptySnap = classifyModels([], null, { profile: "free" });
+    const emptyTable = nivelCLines(emptySnap.matrixMarkdown);
+    expect(countCols(emptyTable[0]!)).toBe(8);
+    expect(countCols(emptyTable[1]!)).toBe(8);
+    expect(countCols(emptyTable[2]!)).toBe(8);
   });
 
-  test("19. spawnAgent filtra candidatos con require_zdr y exclude_family del catálogo", async () => {
+  test("22. spawnAgent filtra candidatos con require_zdr (fail-closed), exclude_family y env vars", async () => {
     const repo = await createTempRepo();
     const catalog = {
       getEffectiveProfileSync: () => "free" as const,
@@ -1227,6 +1428,7 @@ describe("BridgeService & WorktreeManager", () => {
       maybeRefreshInBackground: () => {},
       getModelEntriesSync: () => [
         { model: "opencode/alpha-free", zdr: false },
+        { model: "opencode/unknown-free" },
         { model: "opencode/beta-free", zdr: true, family: "deepseek" },
         { model: "opencode/gamma-free", zdr: true, family: "zephyr" },
       ],
@@ -1241,12 +1443,12 @@ describe("BridgeService & WorktreeManager", () => {
     const svc = new BridgeService(makeExecutor(), {
       env: {
         OPENCODE_BRIDGE_FREE_MODELS:
-          "opencode/alpha-free,opencode/beta-free,opencode/gamma-free",
+          "opencode/alpha-free,opencode/unknown-free,opencode/beta-free,opencode/gamma-free",
       },
       catalog,
     });
 
-    // 1. require_zdr excluye alpha-free (zdr: false); el primero disponible es beta
+    // 1. require_zdr fail-closed excluye zdr:false (alpha) Y zdr:undefined (unknown); entra beta
     const j1 = await svc.spawnAgent({
       task: "zdr-ok",
       tier: "free",
@@ -1276,7 +1478,7 @@ describe("BridgeService & WorktreeManager", () => {
     // 3. Filtros combinados que vacían la lista -> failed con mensaje claro
     const svc2 = new BridgeService(makeExecutor(), {
       env: {
-        OPENCODE_BRIDGE_FREE_MODELS: "opencode/alpha-free,opencode/beta-free",
+        OPENCODE_BRIDGE_FREE_MODELS: "opencode/alpha-free,opencode/unknown-free,opencode/beta-free",
       },
       catalog,
     });
@@ -1294,7 +1496,64 @@ describe("BridgeService & WorktreeManager", () => {
     expect(r3.stderr).toContain("require_zdr=true");
     expect(r3.stderr).toContain("exclude_family='deepseek'");
 
-    // 4. El downgrade a free también respeta los filtros: si vacían, failed
+    // 4. Catálogo vacío con require_zdr=true falla (fail-closed)
+    const svcCold = new BridgeService(makeExecutor(), {
+      env: { OPENCODE_BRIDGE_FREE_MODELS: "opencode/beta-free" },
+    });
+    const jCold = await svcCold.spawnAgent({
+      task: "zdr-en-frio",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+    });
+    const rCold = await waitDone(svcCold, jCold.job_id);
+    expect(rCold.status).toBe("failed");
+
+    // 5. exclude_family: "go" no excluye opencode-go/glm-5.3 por el prefijo de proveedor
+    seen.length = 0;
+    const svcGoPrefix = new BridgeService(makeExecutor(), {
+      env: { OPENCODE_BRIDGE_PROFILE: "go", OPENCODE_BRIDGE_FAST_MODELS: "opencode-go/glm-5.3" },
+      catalog: {
+        ...catalog,
+        getModelEntriesSync: () => [
+          { model: "opencode-go/glm-5.3", zdr: true, family: "glm" },
+        ],
+      },
+    });
+    const jGo = await svcGoPrefix.spawnAgent({
+      task: "prefijo-go",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+      exclude_family: "go",
+    });
+    const rGo = await waitDone(svcGoPrefix, jGo.job_id);
+    expect(rGo.status).toBe("done");
+    expect(rGo.model).toBe("opencode-go/glm-5.3");
+
+    // 6. OPENCODE_BRIDGE_REQUIRE_ZDR y OPENCODE_BRIDGE_EXCLUDE_MODELS aplican incluso sobre CSV override
+    seen.length = 0;
+    const svcEnvFilters = new BridgeService(makeExecutor(), {
+      env: {
+        OPENCODE_BRIDGE_REQUIRE_ZDR: "true",
+        OPENCODE_BRIDGE_EXCLUDE_MODELS: "beta-free",
+        OPENCODE_BRIDGE_FREE_MODELS:
+          "opencode/alpha-free,opencode/beta-free,opencode/gamma-free",
+      },
+      catalog,
+    });
+    const jEnv = await svcEnvFilters.spawnAgent({
+      task: "env-filters-csv",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const rEnv = await waitDone(svcEnvFilters, jEnv.job_id);
+    expect(rEnv.status).toBe("done");
+    expect(rEnv.model).toBe("opencode/gamma-free");
+
+    // 7. El downgrade a free también respeta los filtros: si vacían, failed
     const goCatalog = {
       getEffectiveProfileSync: () => "go" as const,
       getCachedTiersSync: (profile: "free" | "go") =>
@@ -1345,7 +1604,7 @@ describe("BridgeService & WorktreeManager", () => {
     expect(r4.stderr).toContain("Tras el downgrade a free");
     expect(tried).toEqual(["opencode-go/only-go"]);
 
-    // 5. Con require_zdr y ambos modelos ZDR, el downgrade a free termina done
+    // 8. Con require_zdr y ambos modelos ZDR, el downgrade a free termina done
     tried.length = 0;
     const svc4 = new BridgeService(makeGoExecutor(), {
       env: {},
@@ -1364,7 +1623,7 @@ describe("BridgeService & WorktreeManager", () => {
     expect(tried).toEqual(["opencode-go/only-go", "opencode/only-free"]);
   });
 
-  test("20. goAffordable filtra por quotaCostPct <= 15 cuando hay metadata Go (incluye glm-5.3 y kimi-k3.1-pro, excluye argon)", () => {
+  test("23. goAffordable filtra por quotaCostPct <= 15 cuando hay metadata Go (incluye glm-5.3 y kimi-k3.1-pro, excluye argon)", () => {
     const local = [
       "opencode-go/hy4-flash",
       "opencode-go/glm-5.3",
@@ -1452,5 +1711,95 @@ describe("BridgeService & WorktreeManager", () => {
     expect(glmEntry.goMonthlyLimitUsd).toBe(200);
     expect(glmEntry.quotaCostPct).toBe(1.075);
     expect(nestedSnap.tiers.go.reasoning).toContain("opencode-go/glm-5.3");
+  });
+
+  test("24. ModelCatalogManager integra fetchGoModels en paralelo, getModelEntriesSync e invalida caché al cambiar filtros", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-go-meta-cache-"));
+    tempDirs.push(cacheDir);
+    let clock = 1_700_000_000_000;
+    let goFetches = 0;
+
+    const listLocalModels = async () => [
+      "opencode-go/glm-5.3",
+      "opencode-go/grok-4.7",
+    ];
+    const fetchGoModels = async () => {
+      goFetches++;
+      return {
+        "glm-5.3": {
+          id: "glm-5.3",
+          family: "glm",
+          go: { zdr: true, training: false, monthly_usage: { go: 200 } },
+        },
+        "grok-4.7": {
+          id: "grok-4.7",
+          family: "grok",
+          go: { zdr: false, training: false, monthly_usage: { go: 15 } },
+        },
+      };
+    };
+
+    // Aunque fetchRemoteCatalog devuelva null, fetchGoModels corre igual y enriquece heurística
+    const mgr1 = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock,
+      env: { OPENCODE_BRIDGE_PROFILE: "go" },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    const snap1 = await mgr1.getSnapshot();
+    expect(goFetches).toBe(1);
+    expect(mgr1.getModelEntriesSync().map((m) => m.id)).toEqual([
+      "glm-5.3",
+      "grok-4.7",
+    ]);
+    expect(mgr1.getModelEntriesSync().find((m) => m.id === "glm-5.3")?.zdr).toBe(true);
+    expect(mgr1.getModelEntriesSync().find((m) => m.id === "glm-5.3")?.quotaCostPct).toBeDefined();
+
+    // Nueva instancia con mismos filtros usa la caché en disco sin re-consultar
+    const mgrSame = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock + 60_000,
+      env: { OPENCODE_BRIDGE_PROFILE: "go" },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    await mgrSame.getSnapshot();
+    expect(goFetches).toBe(1);
+
+    // Al activar OPENCODE_BRIDGE_REQUIRE_ZDR en el mismo cacheDir, invalida caché y refresca de inmediato
+    const mgrZdr = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock + 120_000,
+      env: {
+        OPENCODE_BRIDGE_PROFILE: "go",
+        OPENCODE_BRIDGE_REQUIRE_ZDR: "true",
+      },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    const snapZdr = await mgrZdr.getSnapshot();
+    expect(goFetches).toBe(2);
+    expect(snapZdr.models.map((m) => m.id)).toEqual(["glm-5.3"]);
+
+    // Al activar OPENCODE_BRIDGE_EXCLUDE_MODELS, vuelve a invalidar caché
+    const mgrExcl = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock + 180_000,
+      env: {
+        OPENCODE_BRIDGE_PROFILE: "go",
+        OPENCODE_BRIDGE_REQUIRE_ZDR: "true",
+        OPENCODE_BRIDGE_EXCLUDE_MODELS: "glm-5.3",
+      },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    const snapExcl = await mgrExcl.getSnapshot();
+    expect(goFetches).toBe(3);
+    expect(snapExcl.models).toEqual([]);
   });
 });

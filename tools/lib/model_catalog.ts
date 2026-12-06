@@ -5,6 +5,8 @@ import {
   detectRateLimit,
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
+  parseBoolEnv,
+  parseCsvEnv,
   resolveProfileConfig,
   type AccessMode,
   type ModelProfile,
@@ -65,6 +67,11 @@ export interface CatalogSnapshot {
     OPENCODE_BRIDGE_FREE_MODELS: string;
     OPENCODE_BRIDGE_FAST_MODELS: string;
     OPENCODE_BRIDGE_REASONING_MODELS: string;
+  };
+  appliedFilters?: {
+    allowContributor: boolean;
+    requireZdr: boolean;
+    excludeModels: string[];
   };
   matrixMarkdown: string;
 }
@@ -177,6 +184,33 @@ function heuristicEntry(
     isAlphaOrBeta,
     source: "heuristic",
   };
+}
+
+function computeQuotaCostPct(
+  inputPrice: number,
+  outputPrice: number,
+  activeMultiplier: number,
+  goMonthlyLimitUsd: number | undefined,
+): number | undefined {
+  if (goMonthlyLimitUsd === undefined) return undefined;
+  return (
+    Math.round(
+      ((((3 * inputPrice + outputPrice) / 4) * activeMultiplier) /
+        goMonthlyLimitUsd) *
+        100 *
+        10_000,
+    ) / 10_000
+  );
+}
+
+function compareByQuotaOrCost(a: CatalogModelEntry, b: CatalogModelEntry): number {
+  const aHas = a.quotaCostPct !== undefined;
+  const bHas = b.quotaCostPct !== undefined;
+  if (aHas && bHas) {
+    return a.quotaCostPct! - b.quotaCostPct! || b.contextK - a.contextK;
+  }
+  if (aHas !== bHas) return aHas ? -1 : 1;
+  return a.effectiveCost - b.effectiveCost || b.contextK - a.contextK;
 }
 
 function freeFastRank(id: string): number {
@@ -300,13 +334,11 @@ function formatMatrixMarkdown(
     ``,
     `## Nivel C — Modelos disponibles detectados (\`${accessMode}\`)`,
     tableHeader,
-    `| :--- | :--- | :--- | :--- | :--- | :--- | :--- |${hasQuotaCost ? " :--- | :--- |" : ""}`,
+    `| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |${hasQuotaCost ? " :--- |" : ""}`,
     ...(tableRows.length > 0
       ? tableRows
       : [
-          hasQuotaCost
-            ? "| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - | - |"
-            : "| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - |",
+          "| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - | - |",
         ]),
   ].join("\n");
 }
@@ -370,8 +402,35 @@ export function classifyModels(
       const rawGoHeuristic = goModelsById?.[id] as any | undefined;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const goMetaHeuristic = (rawGoHeuristic?.go ?? rawGoHeuristic) as any | undefined;
-      if (!allowContributor && goMetaHeuristic?.training === true) continue;
-      entries.push(heuristicEntry(full, provider, id));
+      const family = rawGoHeuristic?.family ?? goMetaHeuristic?.family;
+      const zdr = typeof goMetaHeuristic?.zdr === "boolean" ? goMetaHeuristic.zdr : undefined;
+      const trainsOnData =
+        typeof goMetaHeuristic?.training === "boolean"
+          ? goMetaHeuristic.training
+          : undefined;
+      if (!allowContributor && trainsOnData === true) continue;
+      if (requireZdr && zdr !== true) continue;
+
+      const base = heuristicEntry(full, provider, id);
+      const goMonthlyLimitRaw = Number(goMetaHeuristic?.monthly_usage?.go);
+      const goMonthlyLimitUsd =
+        Number.isFinite(goMonthlyLimitRaw) && goMonthlyLimitRaw > 0
+          ? goMonthlyLimitRaw
+          : undefined;
+      const quotaCostPct = computeQuotaCostPct(
+        base.inputPrice,
+        base.outputPrice,
+        base.activeMultiplier,
+        goMonthlyLimitUsd,
+      );
+      entries.push({
+        ...base,
+        ...(family !== undefined ? { family } : {}),
+        ...(zdr !== undefined ? { zdr } : {}),
+        ...(trainsOnData !== undefined ? { trainsOnData } : {}),
+        ...(goMonthlyLimitUsd !== undefined ? { goMonthlyLimitUsd } : {}),
+        ...(quotaCostPct !== undefined ? { quotaCostPct } : {}),
+      });
       continue;
     }
 
@@ -388,7 +447,7 @@ export function classifyModels(
     const trainsOnData =
       typeof goMeta?.training === "boolean" ? goMeta.training : undefined;
     if (!allowContributor && trainsOnData === true) continue;
-    if (requireZdr && zdr === false) continue;
+    if (requireZdr && zdr !== true) continue;
 
     const reasoning = remote.capabilities?.reasoning?.supported !== false;
     const inputPrice = Number(remote.cost?.text?.input?.price ?? 0);
@@ -405,16 +464,12 @@ export function classifyModels(
       Number.isFinite(goMonthlyLimitRaw) && goMonthlyLimitRaw > 0
         ? goMonthlyLimitRaw
         : undefined;
-    let quotaCostPct: number | undefined;
-    if (goMonthlyLimitUsd !== undefined) {
-      quotaCostPct =
-        Math.round(
-          ((((3 * inputPrice + outputPrice) / 4) * activeMultiplier) /
-            goMonthlyLimitUsd) *
-            100 *
-            10_000,
-        ) / 10_000;
-    }
+    const quotaCostPct = computeQuotaCostPct(
+      inputPrice,
+      outputPrice,
+      activeMultiplier,
+      goMonthlyLimitUsd,
+    );
 
     entries.push({
       model: full,
@@ -466,35 +521,17 @@ export function classifyModels(
   const goBase =
     goAffordable.length > 0
       ? goAffordable
-      : [...goPool]
-          .sort((a, b) =>
-            a.quotaCostPct !== undefined && b.quotaCostPct !== undefined
-              ? a.quotaCostPct - b.quotaCostPct
-              : a.effectiveCost - b.effectiveCost,
-          )
-          .slice(0, 4);
+      : [...goPool].sort(compareByQuotaOrCost).slice(0, 4);
 
-  const goFastCandidates = [...goBase]
-    .filter((e) => !e.isAlphaOrBeta && e.effectiveCost <= 2.5);
-  const goFastHasQuota = goFastCandidates.some((e) => e.quotaCostPct !== undefined);
-  const goFastList = goFastCandidates
-    .sort(
-      goFastHasQuota
-        ? (a, b) => (a.quotaCostPct ?? Infinity) - (b.quotaCostPct ?? Infinity) || b.contextK - a.contextK
-        : (a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK,
-    )
+  const goFastList = [...goBase]
+    .filter((e) => !e.isAlphaOrBeta && e.effectiveCost <= 2.5)
+    .sort(compareByQuotaOrCost)
     .slice(0, 6)
     .map((e) => e.model);
 
-  const goReasonCandidates = [...goBase]
-    .filter((e) => !e.isAlphaOrBeta && e.reasoning && e.effectiveCost > 2.0);
-  const goReasonHasQuota = goReasonCandidates.some((e) => e.quotaCostPct !== undefined);
-  const goReasonList = goReasonCandidates
-    .sort(
-      goReasonHasQuota
-        ? (a, b) => (a.quotaCostPct ?? Infinity) - (b.quotaCostPct ?? Infinity) || b.contextK - a.contextK
-        : (a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK,
-    )
+  const goReasonList = [...goBase]
+    .filter((e) => !e.isAlphaOrBeta && e.reasoning && e.effectiveCost > 2.0)
+    .sort(compareByQuotaOrCost)
     .slice(0, 6)
     .map((e) => e.model);
 
@@ -722,7 +759,9 @@ export class ModelCatalogManager {
     this.ttlMs = this.ttlHours * 3_600_000;
     this.listLocalModels = opts?.listLocalModels;
     this.fetchRemoteCatalog = opts?.fetchRemoteCatalog ?? defaultFetchRemoteCatalog;
-    this.fetchGoModels = opts?.fetchGoModels ?? defaultFetchGoModels;
+    this.fetchGoModels =
+      opts?.fetchGoModels ??
+      (opts?.fetchRemoteCatalog ? async () => null : defaultFetchGoModels);
     this.probeGoModel = opts?.probeGoModel ?? defaultProbeGoModel;
     this.cached = this.loadDiskCacheSync();
   }
@@ -795,8 +834,34 @@ export class ModelCatalogManager {
     return this.cached?.models ?? [];
   }
 
+  private readEnvFilters() {
+    return {
+      allowContributor: parseBoolEnv(this.env.OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR),
+      requireZdr: parseBoolEnv(this.env.OPENCODE_BRIDGE_REQUIRE_ZDR),
+      excludeModels: parseCsvEnv(this.env.OPENCODE_BRIDGE_EXCLUDE_MODELS)
+        .map((s) => s.toLowerCase())
+        .sort(),
+    };
+  }
+
+  private filtersMatchCache(snap: CatalogSnapshot): boolean {
+    if (!snap.appliedFilters) return false;
+    const current = this.readEnvFilters();
+    const cachedEx = [...snap.appliedFilters.excludeModels].sort();
+    return (
+      snap.appliedFilters.allowContributor === current.allowContributor &&
+      snap.appliedFilters.requireZdr === current.requireZdr &&
+      cachedEx.length === current.excludeModels.length &&
+      cachedEx.every((v, idx) => v === current.excludeModels[idx])
+    );
+  }
+
   maybeRefreshInBackground(): void {
-    if (!this.cached || this.isExpired(this.cached)) {
+    if (
+      !this.cached ||
+      this.isExpired(this.cached) ||
+      !this.filtersMatchCache(this.cached)
+    ) {
       void this.refresh().catch(() => {});
     }
   }
@@ -862,6 +927,9 @@ export class ModelCatalogManager {
     if (cfg === "auto" && this.cached.profileSource === "env") {
       return await this.refresh();
     }
+    if (!this.filtersMatchCache(this.cached)) {
+      return await this.refresh();
+    }
     if (this.isExpired(this.cached)) {
       this.maybeRefreshInBackground();
     }
@@ -903,20 +971,14 @@ export class ModelCatalogManager {
     const localResult = this.listLocalModels
       ? { models: await this.listLocalModels(), usedDefaults: false }
       : await defaultListLocalModels();
-    const remoteCatalog = await this.fetchRemoteCatalog();
-    const goModelsById = remoteCatalog ? await this.fetchGoModels() : null;
+    const [remoteCatalog, goModelsById] = await Promise.all([
+      this.fetchRemoteCatalog(),
+      this.fetchGoModels(),
+    ]);
 
     const profileConfig = resolveProfileConfig(this.env);
-    const allowContributor = ["1", "true"].includes(
-      this.env.OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR?.trim().toLowerCase() ?? "",
-    );
-    const requireZdr = ["1", "true"].includes(
-      this.env.OPENCODE_BRIDGE_REQUIRE_ZDR?.trim().toLowerCase() ?? "",
-    );
-    const excludeModels = (this.env.OPENCODE_BRIDGE_EXCLUDE_MODELS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const appliedFilters = this.readEnvFilters();
+    const { allowContributor, requireZdr, excludeModels } = appliedFilters;
     const nowDate = new Date(this.now());
 
     const prelim = classifyModels(localResult.models, remoteCatalog, {
@@ -988,6 +1050,7 @@ export class ModelCatalogManager {
       updatedAt: nowDate.toISOString(),
       ttlHours: this.ttlHours,
       source,
+      appliedFilters,
       ...classified,
     };
 
