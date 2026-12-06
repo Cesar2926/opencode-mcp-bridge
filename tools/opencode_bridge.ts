@@ -10,6 +10,7 @@ import {
 import { createDefaultExecutor } from "./lib/cli_executor.ts";
 import { ModelCatalogManager } from "./lib/model_catalog.ts";
 import { SubagentMemoryStore } from "./lib/memory_store.ts";
+import { ModelTelemetryStore } from "./lib/telemetry_store.ts";
 
 const catalog = new ModelCatalogManager();
 void catalog.getSnapshot().catch((e) => {
@@ -18,7 +19,12 @@ void catalog.getSnapshot().catch((e) => {
 void cleanupStalePatches().catch(() => {});
 
 const memory = new SubagentMemoryStore();
-const service = new BridgeService(createDefaultExecutor(), { catalog, memory });
+const telemetry = new ModelTelemetryStore();
+const service = new BridgeService(createDefaultExecutor(), {
+  catalog,
+  memory,
+  telemetry,
+});
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",
@@ -129,6 +135,7 @@ server.registerTool(
         cooldowns: service.getCooldowns(),
         cache_files: catalog.getCachePaths(),
         matrix_markdown: snap.matrixMarkdown,
+        telemetry: telemetry.getModelStats(),
       });
     } catch (err) {
       return fail(err);
