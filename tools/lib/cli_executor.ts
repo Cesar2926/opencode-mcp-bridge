@@ -48,6 +48,28 @@ export function parseCliNdjson(stdout: string): {
   return { text, errorText };
 }
 
+export function buildCliArgs(
+  input: Pick<SessionRunInput, "mode" | "model">,
+  commandPrefix?: readonly string[],
+): string[] {
+  const agent =
+    input.mode === "readonly" ? "subagent-readonly" : "subagent-worker";
+  return [
+    ...(commandPrefix && commandPrefix.length > 0
+      ? commandPrefix
+      : [process.env.OPENCODE_BIN?.trim() || "opencode"]),
+    "run",
+    "--standalone",
+    "--format",
+    "json",
+    "--agent",
+    agent,
+    ...(input.mode === "worker" ? ["--auto"] : []),
+    "-m",
+    input.model,
+  ];
+}
+
 export class CliSessionExecutor implements SessionExecutor {
   private readonly opencodeConfigPath = path.resolve(
     import.meta.dir,
@@ -56,26 +78,15 @@ export class CliSessionExecutor implements SessionExecutor {
     "opencode.json",
   );
 
+  constructor(private readonly commandPrefix?: readonly string[]) {}
+
   async run(input: SessionRunInput): Promise<SessionRunOutput> {
-    const agent =
-      input.mode === "readonly" ? "subagent-readonly" : "subagent-worker";
-    const args = [
-      "opencode",
-      "run",
-      "--standalone",
-      "--format",
-      "json",
-      "--agent",
-      agent,
-      ...(input.mode === "worker" ? ["--auto"] : []),
-      "-m",
-      input.model,
-      input.task,
-    ];
+    const args = buildCliArgs(input, this.commandPrefix);
 
     const proc = Bun.spawn(args, {
       cwd: input.worktreeDir,
       env: { ...process.env, OPENCODE_CONFIG: this.opencodeConfigPath },
+      stdin: new TextEncoder().encode(input.task),
       stdout: "pipe",
       stderr: "pipe",
     });

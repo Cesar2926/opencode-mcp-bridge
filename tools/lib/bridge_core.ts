@@ -132,6 +132,22 @@ export function detectRateLimit(text?: string): boolean {
   return Boolean(text && RATE_LIMIT_RE.test(text));
 }
 
+export function resolveMaxTimeoutSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.OPENCODE_BRIDGE_MAX_TIMEOUT_SEC;
+  if (raw === undefined || raw.trim() === "") {
+    return 180;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 10 || parsed > 600) {
+    throw new Error(
+      `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC inválido: "${raw}". Debe ser un entero entre 10 y 600.`,
+    );
+  }
+  return parsed;
+}
+
 export async function git(
   args: string[],
   cwd: string,
@@ -513,9 +529,16 @@ export class BridgeService {
     if (!["readonly", "worker"].includes(mode)) {
       throw new Error(`mode inválido: ${mode}`);
     }
+    const maxTimeoutSec = resolveMaxTimeoutSec(this.env);
     const timeoutSec = input.timeout_sec ?? 120;
-    if (!Number.isInteger(timeoutSec) || timeoutSec < 10 || timeoutSec > 180) {
-      throw new Error("timeout_sec debe ser un entero entre 10 y 180.");
+    if (
+      !Number.isInteger(timeoutSec) ||
+      timeoutSec < 10 ||
+      timeoutSec > maxTimeoutSec
+    ) {
+      throw new Error(
+        `timeout_sec debe ser un entero entre 10 y ${maxTimeoutSec}.`,
+      );
     }
 
     const repoPath = await resolveRepo(input.repo_path, this.env);

@@ -61,7 +61,7 @@ Cada worktree temporal hereda `HEAD`, cambios trackeados locales (`git stash cre
 
 | Herramienta | Parámetros clave | Descripción |
 | :--- | :--- | :--- |
-| `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`), `repo_path?`, `context_topic?`, `use_memory?` | Crea un `git worktree` temporal, inyecta contexto táctico si aplica y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
+| `spawn_opencode_agent` | `task`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `timeout_sec?` (`10..180`, ampliable hasta `600` con `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC`), `repo_path?`, `context_topic?`, `use_memory?` | Crea un `git worktree` temporal, inyecta contexto táctico si aplica y lanza el subagente en segundo plano; retorna `job_id` inmediato. |
 | `get_agent_result` | `job_id`, `wait_sec?` (`0..60`), `include_diff?` (`boolean`) | Devuelve `status`, `model`, `stdout_summary` (≤4000 chars), `diff_stat`, `diff_preview?` (≤8000 chars si `include_diff: true`), `has_patch` y `applied`; con `wait_sec > 0` espera al finalizar o vencer el intervalo (long-poll). |
 | `apply_agent_changes` | `job_id` | Valida con `git apply --check`, aplica el parche sobre el repo del job y elimina el `.patch` temporal. |
 | `get_model_matrix` | `refresh?` (`boolean`) | Devuelve cascadas eficientes por perfil, variables generadas, cooldowns activos y la matriz de decisión. |
@@ -73,6 +73,7 @@ Cada worktree temporal hereda `HEAD`, cambios trackeados locales (`git stash cre
 | :--- | :--- |
 | `OPENCODE_BRIDGE_PROFILE` | Modo del perfil: `"auto"` por defecto (detecta automáticamente `free` vs `free+go` verificando `opencode models` + sonda cacheada y degrada en caliente a `free` si Go devuelve `401`/`403`), `"free"` (fuerza solo `opencode/*-free`) o `"go"` (fuerza cascadas `opencode-go/*` sin sonda). |
 | `OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS` | Límite máximo de subagentes CLI ejecutándose en paralelo (entero `>= 1`, por defecto `3`). |
+| `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC` | Amplía el límite superior de `timeout_sec` en `spawn_opencode_agent` (entero `10..600`; por defecto `180`). |
 | `OPENCODE_BRIDGE_CATALOG_TTL_HOURS` | Intervalo de refresco automático del catálogo local (horas, por defecto `6`). |
 | `OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR` | `1` / `true` para incluir modelos `*-contributor*` en la selección automática (excluidos por defecto). |
 | `REPO_PATH` | Repositorio destino por defecto cuando no se envía `repo_path`. |
