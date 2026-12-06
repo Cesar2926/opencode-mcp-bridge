@@ -530,7 +530,7 @@ export class BridgeService {
       throw new Error(`mode inválido: ${mode}`);
     }
     const maxTimeoutSec = resolveMaxTimeoutSec(this.env);
-    const timeoutSec = input.timeout_sec ?? 120;
+    const timeoutSec = input.timeout_sec ?? Math.min(120, maxTimeoutSec);
     if (
       !Number.isInteger(timeoutSec) ||
       timeoutSec < 10 ||

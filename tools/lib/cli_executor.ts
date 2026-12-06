@@ -57,7 +57,7 @@ export function buildCliArgs(
   return [
     ...(commandPrefix && commandPrefix.length > 0
       ? commandPrefix
-      : [process.env.OPENCODE_BIN?.trim() || "opencode"]),
+      : ["opencode"]),
     "run",
     "--standalone",
     "--format",

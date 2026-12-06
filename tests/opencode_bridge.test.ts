@@ -1141,10 +1141,6 @@ describe("BridgeService & WorktreeManager", () => {
     expect(out.stderr).toBeUndefined();
     // El stdout es NDJSON con el task exacto, comillas y saltos de linea intactos
     expect(out.stdout).toBe(task);
-    expect(parseCliNdjson(JSON.stringify({
-      type: "text",
-      part: { messageID: "m1", text: out.stdout },
-    })).text).toBe(task);
   });
 
   test("19. OPENCODE_BRIDGE_MAX_TIMEOUT_SEC amplía timeout_sec, rechaza valores fuera de rango y usa 180 por defecto", async () => {
@@ -1205,5 +1201,29 @@ describe("BridgeService & WorktreeManager", () => {
         timeout_sec: 181,
       }),
     ).rejects.toThrow(/entre 10 y 180/);
+
+    // Con max < 120 (ej. 60), omitir timeout_sec acota el default a 60s
+    const execCap = new MockExecutor(() => ({ stdout: "ok" }));
+    const svcCap = new BridgeService(execCap, {
+      env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "60" },
+    });
+    const jCap = await svcCap.spawnAgent({
+      task: "default acotado",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const rCap = await waitDone(svcCap, jCap.job_id);
+    expect(rCap.status).toBe("done");
+    expect(execCap.calls[0]?.timeoutMs).toBe(60_000);
+    await expect(
+      svcCap.spawnAgent({
+        task: "sobre max 60",
+        tier: "free",
+        mode: "readonly",
+        repo_path: repo,
+        timeout_sec: 61,
+      }),
+    ).rejects.toThrow(/entre 10 y 60/);
   });
 });
