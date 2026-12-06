@@ -39,6 +39,11 @@ export interface CatalogModelEntry {
   effectiveCost: number;
   isAlphaOrBeta: boolean;
   source: "remote" | "heuristic";
+  family?: string;
+  zdr?: boolean;
+  trainsOnData?: boolean;
+  goMonthlyLimitUsd?: number;
+  quotaCostPct?: number;
 }
 
 export interface CatalogSnapshot {
@@ -68,7 +73,12 @@ const UTC_DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
 const REMOTE_CATALOG_URL = "https://models.opencode.ai/experimental/v2.0/api.json";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function matchCondition(cond: any, utcDay: string, utcHHMM: string): boolean {
+function matchCondition(
+  cond: any,
+  utcDay: string,
+  utcHHMM: string,
+  utcDateStr: string,
+): boolean {
   if (!cond || typeof cond !== "object") return false;
   if (cond.utc_days?.in && Array.isArray(cond.utc_days.in)) {
     if (!cond.utc_days.in.includes(utcDay)) return false;
@@ -79,11 +89,17 @@ function matchCondition(cond: any, utcDay: string, utcHHMM: string): boolean {
     if (typeof cond.utc_hours.lt === "string" && utcHHMM >= cond.utc_hours.lt) return false;
     if (typeof cond.utc_hours.lte === "string" && utcHHMM > cond.utc_hours.lte) return false;
   }
+  if (cond.date && typeof cond.date === "object") {
+    if (typeof cond.date.gte === "string" && utcDateStr < cond.date.gte) return false;
+    if (typeof cond.date.gt === "string" && utcDateStr <= cond.date.gt) return false;
+    if (typeof cond.date.lt === "string" && utcDateStr >= cond.date.lt) return false;
+    if (typeof cond.date.lte === "string" && utcDateStr > cond.date.lte) return false;
+  }
   if (Array.isArray(cond.all)) {
-    if (!cond.all.every((sub: unknown) => matchCondition(sub, utcDay, utcHHMM))) return false;
+    if (!cond.all.every((sub: unknown) => matchCondition(sub, utcDay, utcHHMM, utcDateStr))) return false;
   }
   if (Array.isArray(cond.any)) {
-    if (!cond.any.some((sub: unknown) => matchCondition(sub, utcDay, utcHHMM))) return false;
+    if (!cond.any.some((sub: unknown) => matchCondition(sub, utcDay, utcHHMM, utcDateStr))) return false;
   }
   return true;
 }
@@ -98,10 +114,11 @@ export function computeActiveMultiplier(
   const hh = String(nowUtc.getUTCHours()).padStart(2, "0");
   const mm = String(nowUtc.getUTCMinutes()).padStart(2, "0");
   const utcHHMM = `${hh}:${mm}`;
+  const utcDateStr = nowUtc.toISOString().slice(0, 10);
 
   let factor = 1;
   for (const rule of multipliers) {
-    if (rule?.when && matchCondition(rule.when, utcDay, utcHHMM)) {
+    if (rule?.when && matchCondition(rule.when, utcDay, utcHHMM, utcDateStr)) {
       const f = Number(rule.factor);
       if (Number.isFinite(f) && f > factor) factor = f;
     }
@@ -227,12 +244,32 @@ function formatMatrixMarkdown(
     })
     .sort((a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK);
 
+  const zdrMark = (e: CatalogModelEntry): string =>
+    e.zdr === true ? "sí" : e.zdr === false ? "no" : "?";
+  const hasQuotaCost = visibleEntries.some((e) => e.quotaCostPct !== undefined);
+
+  const tableHeader = hasQuotaCost
+    ? `| Modelo | Proveedor | Precio in/out | Contexto | Multiplicador | Costo efectivo | ZDR | Cuota %/1M | Tier asignado |`
+    : `| Modelo | Proveedor | Precio in/out | Contexto | Multiplicador | Costo efectivo | ZDR | Tier asignado |`;
+
   const tableRows = visibleEntries.map((e) => {
     const price = e.inputPrice === 0 && e.outputPrice === 0
       ? "$0 / $0"
       : `$${e.inputPrice} / $${e.outputPrice}`;
     const eff = e.effectiveCost === 0 ? "$0" : `$${e.effectiveCost.toFixed(2)}`;
-    return `| \`${e.model}\` | \`${e.provider}\` | ${price} | ${e.contextK}k | ${e.activeMultiplier}x | ${eff} | ${assignedTierForModel(e.model, active)} |`;
+    const quota = e.quotaCostPct !== undefined ? `${e.quotaCostPct}%` : "-";
+    const rowCore = [
+      `\`${e.model}\``,
+      `\`${e.provider}\``,
+      price,
+      `${e.contextK}k`,
+      `${e.activeMultiplier}x`,
+      eff,
+      zdrMark(e),
+    ];
+    return hasQuotaCost
+      ? `| ${rowCore.join(" | ")} | ${quota} | ${assignedTierForModel(e.model, active)} |`
+      : `| ${rowCore.join(" | ")} | ${assignedTierForModel(e.model, active)} |`;
   });
 
   const probeNote = goDetection.probeModel
@@ -262,11 +299,15 @@ function formatMatrixMarkdown(
     `| \`reasoning\` | ${describe(active.reasoning)} |`,
     ``,
     `## Nivel C — Modelos disponibles detectados (\`${accessMode}\`)`,
-    `| Modelo | Proveedor | Precio in/out | Contexto | Multiplicador | Costo efectivo | Tier asignado |`,
-    `| :--- | :--- | :--- | :--- | :--- | :--- | :--- |`,
+    tableHeader,
+    `| :--- | :--- | :--- | :--- | :--- | :--- | :--- |${hasQuotaCost ? " :--- | :--- |" : ""}`,
     ...(tableRows.length > 0
       ? tableRows
-      : ["| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - |"]),
+      : [
+          hasQuotaCost
+            ? "| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - | - |"
+            : "| _(sin modelos en catálogo; usando defaults embebidos)_ | - | - | - | - | - | - |",
+        ]),
   ].join("\n");
 }
 
@@ -281,10 +322,19 @@ export function classifyModels(
     accessMode?: AccessMode;
     profileSource?: "auto" | "env";
     goDetection?: GoDetectionInfo;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    goModelsById?: Record<string, any> | null;
+    requireZdr?: boolean;
+    excludeModels?: readonly string[];
   },
 ): Omit<CatalogSnapshot, "updatedAt" | "ttlHours" | "source"> {
   const nowUtc = opts?.nowUtc ?? new Date();
   const allowContributor = opts?.allowContributor ?? false;
+  const requireZdr = opts?.requireZdr ?? false;
+  const excludeModels = new Set(
+    (opts?.excludeModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean),
+  );
+  const goModelsById = opts?.goModelsById;
   const profile = opts?.profile ?? "free";
   const accessMode: AccessMode = opts?.accessMode ?? (profile === "go" ? "free+go" : "free");
   const profileSource = opts?.profileSource ?? "auto";
@@ -306,10 +356,19 @@ export function classifyModels(
     const id = match[2]!;
     if (provider === "opencode" && !id.endsWith("-free")) continue;
     if (!allowContributor && /contributor/i.test(id)) continue;
+    if (
+      excludeModels.has(full.toLowerCase()) ||
+      excludeModels.has(id.toLowerCase())
+    ) {
+      continue;
+    }
     seen.add(full);
 
     const remote = remoteCatalog?.[provider]?.models?.[id];
     if (!remote) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const goMetaHeuristic = goModelsById?.[id] as any | undefined;
+      if (!allowContributor && goMetaHeuristic?.training === true) continue;
       entries.push(heuristicEntry(full, provider, id));
       continue;
     }
@@ -317,6 +376,15 @@ export function classifyModels(
     const status = String(remote.status ?? "active");
     const tools = remote.capabilities?.tools?.supported !== false;
     if (status === "deprecated" || !tools) continue;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const goMeta = (remote.go ?? goModelsById?.[id]) as any | undefined;
+    const family = remote.family ?? goMeta?.family;
+    const zdr = typeof goMeta?.zdr === "boolean" ? goMeta.zdr : undefined;
+    const trainsOnData =
+      typeof goMeta?.training === "boolean" ? goMeta.training : undefined;
+    if (!allowContributor && trainsOnData === true) continue;
+    if (requireZdr && zdr === false) continue;
 
     const reasoning = remote.capabilities?.reasoning?.supported !== false;
     const inputPrice = Number(remote.cost?.text?.input?.price ?? 0);
@@ -327,6 +395,22 @@ export function classifyModels(
     const activeMultiplier = computeActiveMultiplier(remote.cost?.multipliers, nowUtc);
     const effectiveCost = (inputPrice + 3 * outputPrice) * activeMultiplier;
     const isAlphaOrBeta = status === "beta" || /(^|-)alpha(-|$)/i.test(id);
+
+    const goMonthlyLimitRaw = Number(goMeta?.monthly_usage?.go);
+    const goMonthlyLimitUsd =
+      Number.isFinite(goMonthlyLimitRaw) && goMonthlyLimitRaw > 0
+        ? goMonthlyLimitRaw
+        : undefined;
+    let quotaCostPct: number | undefined;
+    if (goMonthlyLimitUsd !== undefined) {
+      quotaCostPct =
+        Math.round(
+          ((((3 * inputPrice + outputPrice) / 4) * activeMultiplier) /
+            goMonthlyLimitUsd) *
+            100 *
+            10_000,
+        ) / 10_000;
+    }
 
     entries.push({
       model: full,
@@ -342,6 +426,11 @@ export function classifyModels(
       effectiveCost,
       isAlphaOrBeta,
       source: "remote",
+      ...(family !== undefined ? { family } : {}),
+      ...(zdr !== undefined ? { zdr } : {}),
+      ...(trainsOnData !== undefined ? { trainsOnData } : {}),
+      ...(goMonthlyLimitUsd !== undefined ? { goMonthlyLimitUsd } : {}),
+      ...(quotaCostPct !== undefined ? { quotaCostPct } : {}),
     });
   }
 
@@ -373,15 +462,27 @@ export function classifyModels(
       ? goAffordable
       : [...goPool].sort((a, b) => a.effectiveCost - b.effectiveCost).slice(0, 4);
 
-  const goFastList = [...goBase]
-    .filter((e) => !e.isAlphaOrBeta && e.effectiveCost <= 2.5)
-    .sort((a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK)
+  const goFastCandidates = [...goBase]
+    .filter((e) => !e.isAlphaOrBeta && e.effectiveCost <= 2.5);
+  const goFastHasQuota = goFastCandidates.some((e) => e.quotaCostPct !== undefined);
+  const goFastList = goFastCandidates
+    .sort(
+      goFastHasQuota
+        ? (a, b) => (a.quotaCostPct ?? Infinity) - (b.quotaCostPct ?? Infinity) || b.contextK - a.contextK
+        : (a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK,
+    )
     .slice(0, 6)
     .map((e) => e.model);
 
-  const goReasonList = [...goBase]
-    .filter((e) => !e.isAlphaOrBeta && e.reasoning && e.effectiveCost > 2.0)
-    .sort((a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK)
+  const goReasonCandidates = [...goBase]
+    .filter((e) => !e.isAlphaOrBeta && e.reasoning && e.effectiveCost > 2.0);
+  const goReasonHasQuota = goReasonCandidates.some((e) => e.quotaCostPct !== undefined);
+  const goReasonList = goReasonCandidates
+    .sort(
+      goReasonHasQuota
+        ? (a, b) => (a.quotaCostPct ?? Infinity) - (b.quotaCostPct ?? Infinity) || b.contextK - a.contextK
+        : (a, b) => a.effectiveCost - b.effectiveCost || b.contextK - a.contextK,
+    )
     .slice(0, 6)
     .map((e) => e.model);
 
@@ -487,6 +588,29 @@ async function defaultFetchRemoteCatalog(): Promise<Record<string, any> | null> 
   }
 }
 
+const GO_MODELS_URL = "https://opencode.ai/inference/go/v1/models";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function defaultFetchGoModels(): Promise<Record<string, any> | null> {
+  try {
+    const res = await fetch(GO_MODELS_URL, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { data?: Array<Record<string, unknown>> };
+    if (!Array.isArray(json?.data)) return null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const byId: Record<string, any> = {};
+    for (const entry of json.data) {
+      const id = typeof entry?.id === "string" ? entry.id : undefined;
+      if (id) byId[id] = entry;
+    }
+    return Object.keys(byId).length > 0 ? byId : null;
+  } catch {
+    return null;
+  }
+}
+
 async function defaultProbeGoModel(model: string): Promise<GoProbeResult> {
   const opencodeConfigPath = path.resolve(import.meta.dir, "..", "..", "opencode.json");
   try {
@@ -555,6 +679,8 @@ export interface ModelCatalogOptions {
   listLocalModels?: () => Promise<string[]>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   fetchRemoteCatalog?: () => Promise<Record<string, any> | null>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  fetchGoModels?: () => Promise<Record<string, any> | null>;
   probeGoModel?: (model: string) => Promise<GoProbeResult>;
 }
 
@@ -567,6 +693,8 @@ export class ModelCatalogManager {
   private readonly listLocalModels?: () => Promise<string[]>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly fetchRemoteCatalog: () => Promise<Record<string, any> | null>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly fetchGoModels: () => Promise<Record<string, any> | null>;
   private readonly probeGoModel: (model: string) => Promise<GoProbeResult>;
   private cached?: CatalogSnapshot;
   private inFlightRefresh?: Promise<CatalogSnapshot>;
@@ -582,6 +710,7 @@ export class ModelCatalogManager {
     this.ttlMs = this.ttlHours * 3_600_000;
     this.listLocalModels = opts?.listLocalModels;
     this.fetchRemoteCatalog = opts?.fetchRemoteCatalog ?? defaultFetchRemoteCatalog;
+    this.fetchGoModels = opts?.fetchGoModels ?? defaultFetchGoModels;
     this.probeGoModel = opts?.probeGoModel ?? defaultProbeGoModel;
     this.cached = this.loadDiskCacheSync();
   }
@@ -645,6 +774,13 @@ export class ModelCatalogManager {
       this.cached = this.loadDiskCacheSync();
     }
     return this.cached?.tiers?.[profile];
+  }
+
+  getModelEntriesSync(): readonly CatalogModelEntry[] {
+    if (!this.cached) {
+      this.cached = this.loadDiskCacheSync();
+    }
+    return this.cached?.models ?? [];
   }
 
   maybeRefreshInBackground(): void {
@@ -756,16 +892,27 @@ export class ModelCatalogManager {
       ? { models: await this.listLocalModels(), usedDefaults: false }
       : await defaultListLocalModels();
     const remoteCatalog = await this.fetchRemoteCatalog();
+    const goModelsById = remoteCatalog ? await this.fetchGoModels() : null;
 
     const profileConfig = resolveProfileConfig(this.env);
     const allowContributor = ["1", "true"].includes(
       this.env.OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR?.trim().toLowerCase() ?? "",
     );
+    const requireZdr = ["1", "true"].includes(
+      this.env.OPENCODE_BRIDGE_REQUIRE_ZDR?.trim().toLowerCase() ?? "",
+    );
+    const excludeModels = (this.env.OPENCODE_BRIDGE_EXCLUDE_MODELS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     const nowDate = new Date(this.now());
 
     const prelim = classifyModels(localResult.models, remoteCatalog, {
       nowUtc: nowDate,
       allowContributor,
+      goModelsById,
+      requireZdr,
+      excludeModels,
       profile: "free",
     });
 
@@ -808,6 +955,9 @@ export class ModelCatalogManager {
     const classified = classifyModels(localResult.models, remoteCatalog, {
       nowUtc: nowDate,
       allowContributor,
+      goModelsById,
+      requireZdr,
+      excludeModels,
       profile,
       accessMode,
       profileSource,

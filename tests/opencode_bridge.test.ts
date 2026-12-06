@@ -1057,4 +1057,310 @@ describe("BridgeService & WorktreeManager", () => {
       mem.close();
     }
   });
+
+  test("17. computeActiveMultiplier soporta when.date (gte/gt/lt/lte como YYYY-MM-DD)", () => {
+    const gte = [{ factor: 3, when: { date: { gte: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(gte, new Date("2026-12-01T00:00:00Z"))).toBe(3);
+    expect(computeActiveMultiplier(gte, new Date("2026-12-05T10:30:00Z"))).toBe(3);
+    expect(computeActiveMultiplier(gte, new Date("2026-11-30T23:59:00Z"))).toBe(1);
+
+    const gt = [{ factor: 2, when: { date: { gt: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(gt, new Date("2026-12-02T00:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(gt, new Date("2026-12-01T12:00:00Z"))).toBe(1);
+
+    const lt = [{ factor: 2, when: { date: { lt: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(lt, new Date("2026-11-30T00:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(lt, new Date("2026-12-01T00:00:00Z"))).toBe(1);
+
+    const lte = [{ factor: 2, when: { date: { lte: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(lte, new Date("2026-12-01T00:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(lte, new Date("2026-12-02T00:00:00Z"))).toBe(1);
+
+    // Se combina con reglas existentes por día/hora
+    const combined = [
+      {
+        factor: 5,
+        when: {
+          utc_days: { in: ["mon"] },
+          date: { gte: "2026-12-01" },
+        },
+      },
+    ];
+    expect(
+      computeActiveMultiplier(combined, new Date("2026-12-07T10:00:00Z")),
+    ).toBe(5);
+    expect(
+      computeActiveMultiplier(combined, new Date("2026-11-23T10:00:00Z")),
+    ).toBe(1);
+  });
+
+  test("18. classifyModels: metadata Go (family/zdr/training/cuota), requireZdr y excludeModels", () => {
+    const local = [
+      "opencode-go/model-a",
+      "opencode-go/model-b",
+      "opencode-go/model-c",
+      "opencode-go/model-d",
+    ];
+    const remote = {
+      "opencode-go": {
+        models: {
+          "model-a": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+            go: {
+              family: "alpha-family",
+              zdr: true,
+              training: false,
+              monthly_usage: { go: 10 },
+            },
+          },
+          "model-b": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.2 }, output: { price: 0.8 } } },
+            go: {
+              family: "deepseek",
+              zdr: false,
+              training: false,
+              monthly_usage: { go: 10 },
+            },
+          },
+          "model-c": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+            go: { family: "kimi", zdr: true, training: true },
+          },
+          "model-d": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+          },
+        },
+      },
+    };
+    const goModelsById = {
+      "model-d": {
+        family: "qwen",
+        zdr: true,
+        training: false,
+        monthly_usage: { go: 5 },
+      },
+    };
+
+    const snap = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      goModelsById,
+    });
+    const entryA = snap.models.find((m) => m.id === "model-a")!;
+    expect(entryA.family).toBe("alpha-family");
+    expect(entryA.zdr).toBe(true);
+    expect(entryA.trainsOnData).toBe(false);
+    expect(entryA.goMonthlyLimitUsd).toBe(10);
+    // (((3*0.1 + 0.4) / 4) * 1) / 10 * 100 = 1.75
+    expect(entryA.quotaCostPct).toBe(1.75);
+
+    // model-c (training: true) queda excluido sin allowContributor
+    const ids = snap.models.map((m) => m.id);
+    expect(ids).not.toContain("model-c");
+    expect(ids).toContain("model-a");
+    expect(ids).toContain("model-b");
+    expect(ids).toContain("model-d");
+
+    // model-d toma la metadata de goModelsById (remoto no trae `go`)
+    const entryD = snap.models.find((m) => m.id === "model-d")!;
+    expect(entryD.family).toBe("qwen");
+    expect(entryD.zdr).toBe(true);
+    expect(entryD.goMonthlyLimitUsd).toBe(5);
+    // (((3*0.1 + 0.4) / 4) * 1) / 5 * 100 = 3.5
+    expect(entryD.quotaCostPct).toBe(3.5);
+
+    // Con allowContributor sí entra el modelo entrenado con datos de usuarios
+    const withContrib = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      allowContributor: true,
+      goModelsById,
+    });
+    expect(withContrib.models.map((m) => m.id)).toContain("model-c");
+
+    // requireZdr excluye zdr === false
+    const zdrOnly = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      requireZdr: true,
+      goModelsById,
+    });
+    const zdrIds = zdrOnly.models.map((m) => m.id);
+    expect(zdrIds).not.toContain("model-b");
+    expect(zdrIds).toContain("model-a");
+
+    // excludeModels por full o por id, case-insensitive
+    const excluded = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      excludeModels: ["OPENCODE-GO/MODEL-A", "model-d"],
+      goModelsById,
+    });
+    const exIds = excluded.models.map((m) => m.id);
+    expect(exIds).not.toContain("model-a");
+    expect(exIds).not.toContain("model-d");
+    expect(exIds).toContain("model-b");
+
+    // La matriz incluye la columna ZDR y Cuota %/1M cuando existe quotaCostPct
+    expect(snap.matrixMarkdown).toContain("ZDR");
+    expect(snap.matrixMarkdown).toContain("Cuota %/1M");
+    expect(snap.matrixMarkdown).toContain("1.75%");
+  });
+
+  test("19. spawnAgent filtra candidatos con require_zdr y exclude_family del catálogo", async () => {
+    const repo = await createTempRepo();
+    const catalog = {
+      getEffectiveProfileSync: () => "free" as const,
+      getCachedTiersSync: () => undefined,
+      maybeRefreshInBackground: () => {},
+      getModelEntriesSync: () => [
+        { model: "opencode/alpha-free", zdr: false },
+        { model: "opencode/beta-free", zdr: true, family: "deepseek" },
+        { model: "opencode/gamma-free", zdr: true, family: "zephyr" },
+      ],
+    };
+    const seen: string[] = [];
+    const makeExecutor = () =>
+      new MockExecutor((input) => {
+        seen.push(input.model);
+        return { stdout: "ok" };
+      });
+
+    const svc = new BridgeService(makeExecutor(), {
+      env: {
+        OPENCODE_BRIDGE_FREE_MODELS:
+          "opencode/alpha-free,opencode/beta-free,opencode/gamma-free",
+      },
+      catalog,
+    });
+
+    // 1. require_zdr excluye alpha-free (zdr: false); el primero disponible es beta
+    const j1 = await svc.spawnAgent({
+      task: "zdr-ok",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+    });
+    const r1 = await waitDone(svc, j1.job_id);
+    expect(r1.status).toBe("done");
+    expect(r1.model).toBe("opencode/beta-free");
+    expect(seen).toEqual(["opencode/beta-free"]);
+
+    // 2. exclude_family (case-insensitive) excluye beta -> cae a alpha
+    seen.length = 0;
+    const j2 = await svc.spawnAgent({
+      task: "sin-deepseek",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      exclude_family: "DeepSeek",
+    });
+    const r2 = await waitDone(svc, j2.job_id);
+    expect(r2.status).toBe("done");
+    expect(r2.model).toBe("opencode/alpha-free");
+    expect(seen).toEqual(["opencode/alpha-free"]);
+
+    // 3. Filtros combinados que vacían la lista -> failed con mensaje claro
+    const svc2 = new BridgeService(makeExecutor(), {
+      env: {
+        OPENCODE_BRIDGE_FREE_MODELS: "opencode/alpha-free,opencode/beta-free",
+      },
+      catalog,
+    });
+    const j3 = await svc2.spawnAgent({
+      task: "sin-candidatos",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+      exclude_family: "deepseek",
+    });
+    const r3 = await waitDone(svc2, j3.job_id);
+    expect(r3.status).toBe("failed");
+    expect(r3.model).toBeUndefined();
+    expect(r3.stderr).toContain("require_zdr=true");
+    expect(r3.stderr).toContain("exclude_family='deepseek'");
+
+    // 4. El downgrade a free también respeta los filtros: si vacían, failed
+    const goCatalog = {
+      getEffectiveProfileSync: () => "go" as const,
+      getCachedTiersSync: (profile: "free" | "go") =>
+        profile === "go"
+          ? {
+              free: ["opencode/only-free"],
+              fast: ["opencode-go/only-go"],
+              reasoning: ["opencode-go/only-go"],
+            }
+          : {
+              free: ["opencode/only-free"],
+              fast: ["opencode/only-free"],
+              reasoning: ["opencode/only-free"],
+            },
+      maybeRefreshInBackground: () => {},
+      notifyGoAuthFailure: () => {},
+      getModelEntriesSync: () => [
+        { model: "opencode-go/only-go", zdr: true, family: "goonly" },
+        { model: "opencode/only-free", zdr: true, family: "zephyr" },
+      ],
+    };
+    const tried: string[] = [];
+    const makeGoExecutor = () =>
+      new MockExecutor((input) => {
+        tried.push(input.model);
+        if (input.model.startsWith("opencode-go/")) {
+          return { stdout: "", stderr: "403 provider.auth: Go required" };
+        }
+        return { stdout: "ok-free" };
+      });
+
+    const svc3 = new BridgeService(makeGoExecutor(), {
+      env: {},
+      catalog: goCatalog,
+    });
+    const j4 = await svc3.spawnAgent({
+      task: "downgrade-filtrado-vacio",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+      exclude_family: "zephyr",
+    });
+    const r4 = await waitDone(svc3, j4.job_id);
+    // only-go corre (familia 'goonly'), falla con 403 y el downgrade a free
+    // solo ofrecería only-free (familia 'zephyr') -> lista vacía -> failed
+    expect(r4.status).toBe("failed");
+    expect(r4.model).toBe("opencode-go/only-go");
+    expect(r4.stderr).toContain("Tras el downgrade a free");
+    expect(tried).toEqual(["opencode-go/only-go"]);
+
+    // 5. Con require_zdr y ambos modelos ZDR, el downgrade a free termina done
+    tried.length = 0;
+    const svc4 = new BridgeService(makeGoExecutor(), {
+      env: {},
+      catalog: goCatalog,
+    });
+    const j5 = await svc4.spawnAgent({
+      task: "downgrade-filtrado-ok",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+    });
+    const r5 = await waitDone(svc4, j5.job_id);
+    expect(r5.status).toBe("done");
+    expect(r5.model).toBe("opencode/only-free");
+    expect(tried).toEqual(["opencode-go/only-go", "opencode/only-free"]);
+  });
 });

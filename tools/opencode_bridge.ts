@@ -52,6 +52,8 @@ server.registerTool(
       repo_path: z.string().optional(),
       context_topic: z.string().optional(),
       use_memory: z.boolean().optional(),
+      require_zdr: z.boolean().optional(),
+      exclude_family: z.string().optional(),
     },
   },
   async (args) => {

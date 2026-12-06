@@ -396,6 +396,8 @@ interface JobRecord {
   timeoutSec: number;
   contextTopic?: string;
   useMemory: boolean;
+  require_zdr?: boolean;
+  exclude_family?: string;
   status: JobStatus;
   modelUsed?: string;
   stdoutSummary: string;
@@ -422,6 +424,14 @@ export interface SpawnInput {
   repo_path?: string;
   context_topic?: string;
   use_memory?: boolean;
+  require_zdr?: boolean;
+  exclude_family?: string;
+}
+
+export interface CatalogModelSummary {
+  model: string;
+  family?: string;
+  zdr?: boolean;
 }
 
 export interface CatalogProvider {
@@ -429,6 +439,44 @@ export interface CatalogProvider {
   getCachedTiersSync(profile: ModelProfile): Record<Tier, string[]> | undefined;
   maybeRefreshInBackground(): void;
   notifyGoAuthFailure?(reason?: string): void;
+  getModelEntriesSync?(): readonly CatalogModelSummary[];
+}
+
+/**
+ * Aplica filtros de privacidad ZDR y exclusión por familia/tokens sobre la
+ * lista de candidatos de un tier. Los modelos sin entrada en catálogo pasan
+ * intactos (no hay evidencia para excluirlos).
+ */
+export function filterCandidateModels(
+  models: readonly string[],
+  entries: readonly CatalogModelSummary[],
+  opts?: { requireZdr?: boolean; excludeFamily?: string },
+): string[] {
+  const requireZdr = opts?.requireZdr === true;
+  const excludeFamily = opts?.excludeFamily?.trim().toLowerCase() || "";
+  if (!requireZdr && !excludeFamily) return [...models];
+
+  const byModel = new Map<string, CatalogModelSummary>();
+  for (const entry of entries) {
+    const full = entry.model.trim().toLowerCase();
+    if (!full) continue;
+    byModel.set(full, entry);
+    const slash = full.indexOf("/");
+    if (slash !== -1) byModel.set(full.slice(slash + 1), entry);
+  }
+
+  return models.filter((m) => {
+    const lower = m.trim().toLowerCase();
+    const entry = byModel.get(lower);
+    if (requireZdr && entry?.zdr === false) return false;
+    if (excludeFamily) {
+      const family = entry?.family?.toLowerCase() ?? "";
+      if (family.includes(excludeFamily) || lower.includes(excludeFamily)) {
+        return false;
+      }
+    }
+    return true;
+  });
 }
 
 export interface MemoryStoreProvider {
@@ -529,6 +577,8 @@ export class BridgeService {
       timeoutSec,
       contextTopic: input.context_topic?.trim() || undefined,
       useMemory: input.use_memory ?? true,
+      require_zdr: input.require_zdr === true ? true : undefined,
+      exclude_family: input.exclude_family?.trim() || undefined,
       status: "running",
       stdoutSummary: "",
       applied: false,
@@ -566,7 +616,24 @@ export class BridgeService {
           : profileConfig;
       const cachedTiers = this.catalog?.getCachedTiersSync(profile);
       this.catalog?.maybeRefreshInBackground();
-      let models = resolveTierModels(this.env, cachedTiers, profile)[job.tier];
+      const catalogEntries = this.catalog?.getModelEntriesSync?.() ?? [];
+      const filters = {
+        requireZdr: job.require_zdr,
+        excludeFamily: job.exclude_family,
+      };
+      let models = filterCandidateModels(
+        resolveTierModels(this.env, cachedTiers, profile)[job.tier],
+        catalogEntries,
+        filters,
+      );
+      if (models.length === 0) {
+        nextStatus = "failed";
+        job.stderr =
+          `Filtros de privacidad descartaron todos los candidatos del tier '${job.tier}' ` +
+          `(require_zdr=${job.require_zdr === true ? "true" : "false"}, ` +
+          `exclude_family='${job.exclude_family ?? ""}'). Job abortado sin ejecutar el subagente.`;
+        return;
+      }
       let downgradedToFree = false;
       const ctx =
         this.memory && job.useMemory
@@ -620,11 +687,23 @@ export class BridgeService {
             if (job.mode === "worker") {
               await resetWorktree(worktreeDir, baseRef);
             }
-            models = resolveTierModels(
-              this.env,
-              this.catalog?.getCachedTiersSync("free"),
-              "free",
-            )[job.tier];
+            models = filterCandidateModels(
+              resolveTierModels(
+                this.env,
+                this.catalog?.getCachedTiersSync("free"),
+                "free",
+              )[job.tier],
+              this.catalog?.getModelEntriesSync?.() ?? catalogEntries,
+              filters,
+            );
+            if (models.length === 0) {
+              nextStatus = "failed";
+              job.stderr =
+                `Tras el downgrade a free, ningún candidato cumple los filtros ` +
+                `(require_zdr=${job.require_zdr === true ? "true" : "false"}, ` +
+                `exclude_family='${job.exclude_family ?? ""}'). Job abortado sin loop infinito.`;
+              return;
+            }
             i = -1;
             continue;
           }
