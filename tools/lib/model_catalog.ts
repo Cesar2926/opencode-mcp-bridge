@@ -367,7 +367,9 @@ export function classifyModels(
     const remote = remoteCatalog?.[provider]?.models?.[id];
     if (!remote) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const goMetaHeuristic = goModelsById?.[id] as any | undefined;
+      const rawGoHeuristic = goModelsById?.[id] as any | undefined;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const goMetaHeuristic = (rawGoHeuristic?.go ?? rawGoHeuristic) as any | undefined;
       if (!allowContributor && goMetaHeuristic?.training === true) continue;
       entries.push(heuristicEntry(full, provider, id));
       continue;
@@ -378,8 +380,10 @@ export function classifyModels(
     if (status === "deprecated" || !tools) continue;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const goMeta = (remote.go ?? goModelsById?.[id]) as any | undefined;
-    const family = remote.family ?? goMeta?.family;
+    const rawGoEntry = goModelsById?.[id] as any | undefined;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const goMeta = (remote.go ?? rawGoEntry?.go ?? rawGoEntry) as any | undefined;
+    const family = remote.family ?? rawGoEntry?.family ?? goMeta?.family;
     const zdr = typeof goMeta?.zdr === "boolean" ? goMeta.zdr : undefined;
     const trainsOnData =
       typeof goMeta?.training === "boolean" ? goMeta.training : undefined;

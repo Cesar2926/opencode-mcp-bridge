@@ -1418,5 +1418,39 @@ describe("BridgeService & WorktreeManager", () => {
     ]);
     expect(snap.tiers.go.fast).not.toContain("opencode-go/gemini-4-argon");
     expect(snap.tiers.go.reasoning).not.toContain("opencode-go/gemini-4-argon");
+
+    // Formato real de /inference/go/v1/models (campos anidados bajo entry.go)
+    const nestedSnap = classifyModels(
+      ["opencode-go/glm-5.3"],
+      {
+        "opencode-go": {
+          models: {
+            "glm-5.3": {
+              status: "active",
+              limit: { context: 1000000 },
+              capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+              cost: { text: { input: { price: 1.4 }, output: { price: 4.4 } } },
+            },
+          },
+        },
+      },
+      {
+        nowUtc: new Date("2026-12-06T13:00:00Z"),
+        profile: "go",
+        goModelsById: {
+          "glm-5.3": {
+            id: "glm-5.3",
+            family: "glm",
+            go: { zdr: true, training: false, monthly_usage: { go: 200 } },
+          },
+        },
+      },
+    );
+    const glmEntry = nestedSnap.models.find((m) => m.id === "glm-5.3")!;
+    expect(glmEntry.family).toBe("glm");
+    expect(glmEntry.zdr).toBe(true);
+    expect(glmEntry.goMonthlyLimitUsd).toBe(200);
+    expect(glmEntry.quotaCostPct).toBe(1.075);
+    expect(nestedSnap.tiers.go.reasoning).toContain("opencode-go/glm-5.3");
   });
 });
