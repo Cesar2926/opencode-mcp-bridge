@@ -1363,4 +1363,60 @@ describe("BridgeService & WorktreeManager", () => {
     expect(r5.model).toBe("opencode/only-free");
     expect(tried).toEqual(["opencode-go/only-go", "opencode/only-free"]);
   });
+
+  test("20. goAffordable filtra por quotaCostPct <= 15 cuando hay metadata Go (incluye glm-5.3 y kimi-k3.1-pro, excluye argon)", () => {
+    const local = [
+      "opencode-go/hy4-flash",
+      "opencode-go/glm-5.3",
+      "opencode-go/kimi-k3.1-pro",
+      "opencode-go/gemini-4-argon",
+    ];
+    const remote = {
+      "opencode-go": {
+        models: {
+          "hy4-flash": {
+            status: "active",
+            limit: { context: 1000000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.07 }, output: { price: 0.281 } } },
+            go: { zdr: true, training: false, monthly_usage: { go: 100 } },
+          },
+          "glm-5.3": {
+            status: "active",
+            limit: { context: 1000000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 1.4 }, output: { price: 4.4 } } },
+            go: { zdr: true, training: false, monthly_usage: { go: 200 } },
+          },
+          "kimi-k3.1-pro": {
+            status: "active",
+            limit: { context: 1048576 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 2 }, output: { price: 10 } } },
+            go: { zdr: true, training: false, monthly_usage: { go: 60 } },
+          },
+          "gemini-4-argon": {
+            status: "active",
+            limit: { context: 1048576 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 4 }, output: { price: 20 } } },
+            go: { zdr: false, training: false, monthly_usage: { go: 15 } },
+          },
+        },
+      },
+    };
+
+    const snap = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-06T13:00:00Z"),
+      profile: "go",
+    });
+
+    expect(snap.tiers.go.fast).toEqual(["opencode-go/hy4-flash"]);
+    expect(snap.tiers.go.reasoning).toEqual([
+      "opencode-go/glm-5.3",
+      "opencode-go/kimi-k3.1-pro",
+    ]);
+    expect(snap.tiers.go.fast).not.toContain("opencode-go/gemini-4-argon");
+    expect(snap.tiers.go.reasoning).not.toContain("opencode-go/gemini-4-argon");
+  });
 });

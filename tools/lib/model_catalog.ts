@@ -456,11 +456,19 @@ export function classifyModels(
     .map((e) => e.model);
 
   const goPool = entries.filter((e) => e.provider === "opencode-go");
-  const goAffordable = goPool.filter((e) => e.effectiveCost <= 12);
+  const goAffordable = goPool.filter((e) =>
+    e.quotaCostPct !== undefined ? e.quotaCostPct <= 15 : e.effectiveCost <= 12,
+  );
   const goBase =
     goAffordable.length > 0
       ? goAffordable
-      : [...goPool].sort((a, b) => a.effectiveCost - b.effectiveCost).slice(0, 4);
+      : [...goPool]
+          .sort((a, b) =>
+            a.quotaCostPct !== undefined && b.quotaCostPct !== undefined
+              ? a.quotaCostPct - b.quotaCostPct
+              : a.effectiveCost - b.effectiveCost,
+          )
+          .slice(0, 4);
 
   const goFastCandidates = [...goBase]
     .filter((e) => !e.isAlphaOrBeta && e.effectiveCost <= 2.5);
