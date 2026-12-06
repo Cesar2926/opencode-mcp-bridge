@@ -1226,4 +1226,580 @@ describe("BridgeService & WorktreeManager", () => {
       }),
     ).rejects.toThrow(/entre 10 y 60/);
   });
+
+  test("20. computeActiveMultiplier soporta when.date (gte/gt/lt/lte como YYYY-MM-DD)", () => {
+    const gte = [{ factor: 3, when: { date: { gte: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(gte, new Date("2026-12-01T00:00:00Z"))).toBe(3);
+    expect(computeActiveMultiplier(gte, new Date("2026-12-05T10:30:00Z"))).toBe(3);
+    expect(computeActiveMultiplier(gte, new Date("2026-11-30T23:59:00Z"))).toBe(1);
+
+    const gt = [{ factor: 2, when: { date: { gt: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(gt, new Date("2026-12-02T00:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(gt, new Date("2026-12-01T12:00:00Z"))).toBe(1);
+
+    const lt = [{ factor: 2, when: { date: { lt: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(lt, new Date("2026-11-30T00:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(lt, new Date("2026-12-01T00:00:00Z"))).toBe(1);
+
+    const lte = [{ factor: 2, when: { date: { lte: "2026-12-01" } } }];
+    expect(computeActiveMultiplier(lte, new Date("2026-12-01T00:00:00Z"))).toBe(2);
+    expect(computeActiveMultiplier(lte, new Date("2026-12-02T00:00:00Z"))).toBe(1);
+
+    // Se combina con reglas existentes por día/hora
+    const combined = [
+      {
+        factor: 5,
+        when: {
+          utc_days: { in: ["mon"] },
+          date: { gte: "2026-12-01" },
+        },
+      },
+    ];
+    expect(
+      computeActiveMultiplier(combined, new Date("2026-12-07T10:00:00Z")),
+    ).toBe(5);
+    expect(
+      computeActiveMultiplier(combined, new Date("2026-11-23T10:00:00Z")),
+    ).toBe(1);
+  });
+
+  test("21. classifyModels: metadata Go (family/zdr/training/cuota), fail-closed ZDR, excludeModels y tabla Markdown", () => {
+    const local = [
+      "opencode-go/model-a",
+      "opencode-go/model-b",
+      "opencode-go/model-c",
+      "opencode-go/model-d",
+      "opencode-go/model-e",
+    ];
+    const remote = {
+      "opencode-go": {
+        models: {
+          "model-a": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+            go: {
+              family: "alpha-family",
+              zdr: true,
+              training: false,
+              monthly_usage: { go: 10 },
+            },
+          },
+          "model-b": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.2 }, output: { price: 0.8 } } },
+            go: {
+              family: "deepseek",
+              zdr: false,
+              training: false,
+              monthly_usage: { go: 10 },
+            },
+          },
+          "model-c": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+            go: { family: "kimi", zdr: true, training: true },
+          },
+          "model-d": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+          },
+          // model-e sin metadata ZDR (zdr: undefined)
+          "model-e": {
+            status: "active",
+            limit: { context: 200000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+          },
+        },
+      },
+    };
+    const goModelsById = {
+      "model-d": {
+        family: "qwen",
+        zdr: true,
+        training: false,
+        monthly_usage: { go: 5 },
+      },
+    };
+
+    const snap = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      goModelsById,
+    });
+    const entryA = snap.models.find((m) => m.id === "model-a")!;
+    expect(entryA.family).toBe("alpha-family");
+    expect(entryA.zdr).toBe(true);
+    expect(entryA.trainsOnData).toBe(false);
+    expect(entryA.goMonthlyLimitUsd).toBe(10);
+    // (((3*0.1 + 0.4) / 4) * 1) / 10 * 100 = 1.75
+    expect(entryA.quotaCostPct).toBe(1.75);
+
+    // model-c (training: true) queda excluido sin allowContributor
+    const ids = snap.models.map((m) => m.id);
+    expect(ids).not.toContain("model-c");
+    expect(ids).toContain("model-a");
+    expect(ids).toContain("model-b");
+    expect(ids).toContain("model-d");
+
+    // model-d toma la metadata de goModelsById (remoto no trae `go`)
+    const entryD = snap.models.find((m) => m.id === "model-d")!;
+    expect(entryD.family).toBe("qwen");
+    expect(entryD.zdr).toBe(true);
+    expect(entryD.goMonthlyLimitUsd).toBe(5);
+    // (((3*0.1 + 0.4) / 4) * 1) / 5 * 100 = 3.5
+    expect(entryD.quotaCostPct).toBe(3.5);
+
+    // Con allowContributor sí entra el modelo entrenado con datos de usuarios
+    const withContrib = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      allowContributor: true,
+      goModelsById,
+    });
+    expect(withContrib.models.map((m) => m.id)).toContain("model-c");
+
+    // requireZdr fail-closed: excluye zdr === false (model-b) y zdr === undefined (model-e)
+    const zdrOnly = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      requireZdr: true,
+      goModelsById,
+    });
+    const zdrIds = zdrOnly.models.map((m) => m.id);
+    expect(zdrIds).not.toContain("model-b");
+    expect(zdrIds).not.toContain("model-e");
+    expect(zdrIds).toContain("model-a");
+    expect(zdrIds).toContain("model-d");
+
+    // excludeModels por full o por id, case-insensitive
+    const excluded = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-07T15:00:00Z"),
+      profile: "go",
+      excludeModels: ["OPENCODE-GO/MODEL-A", "model-d"],
+      goModelsById,
+    });
+    const exIds = excluded.models.map((m) => m.id);
+    expect(exIds).not.toContain("model-a");
+    expect(exIds).not.toContain("model-d");
+    expect(exIds).toContain("model-b");
+
+    // La tabla Markdown tiene el mismo número de columnas en cabecera, separador y filas
+    const countCols = (line: string) =>
+      line.split("|").filter((c) => c.trim().length > 0).length;
+    const nivelCLines = (md: string) =>
+      md.split("## Nivel C")[1]!.trim().split("\n").slice(1);
+
+    expect(snap.matrixMarkdown).toContain("ZDR");
+    expect(snap.matrixMarkdown).toContain("Cuota %/1M");
+    expect(snap.matrixMarkdown).toContain("1.75%");
+    const quotaTable = nivelCLines(snap.matrixMarkdown);
+    expect(countCols(quotaTable[0]!)).toBe(9);
+    expect(countCols(quotaTable[1]!)).toBe(9);
+    expect(countCols(quotaTable[2]!)).toBe(9);
+
+    // Sin quotaCostPct (perfil free) y con catálogo vacío: todas las líneas miden 8 columnas
+    const freeSnap = classifyModels(["opencode/hy4-flash-free"], null, { profile: "free" });
+    const freeTable = nivelCLines(freeSnap.matrixMarkdown);
+    expect(countCols(freeTable[0]!)).toBe(8);
+    expect(countCols(freeTable[1]!)).toBe(8);
+    expect(countCols(freeTable[2]!)).toBe(8);
+
+    const emptySnap = classifyModels([], null, { profile: "free" });
+    const emptyTable = nivelCLines(emptySnap.matrixMarkdown);
+    expect(countCols(emptyTable[0]!)).toBe(8);
+    expect(countCols(emptyTable[1]!)).toBe(8);
+    expect(countCols(emptyTable[2]!)).toBe(8);
+  });
+
+  test("22. spawnAgent filtra candidatos con require_zdr (fail-closed), exclude_family y env vars", async () => {
+    const repo = await createTempRepo();
+    const catalog = {
+      getEffectiveProfileSync: () => "free" as const,
+      getCachedTiersSync: () => undefined,
+      maybeRefreshInBackground: () => {},
+      getModelEntriesSync: () => [
+        { model: "opencode/alpha-free", zdr: false },
+        { model: "opencode/unknown-free" },
+        { model: "opencode/beta-free", zdr: true, family: "deepseek" },
+        { model: "opencode/gamma-free", zdr: true, family: "zephyr" },
+      ],
+    };
+    const seen: string[] = [];
+    const makeExecutor = () =>
+      new MockExecutor((input) => {
+        seen.push(input.model);
+        return { stdout: "ok" };
+      });
+
+    const svc = new BridgeService(makeExecutor(), {
+      env: {
+        OPENCODE_BRIDGE_FREE_MODELS:
+          "opencode/alpha-free,opencode/unknown-free,opencode/beta-free,opencode/gamma-free",
+      },
+      catalog,
+    });
+
+    // 1. require_zdr fail-closed excluye zdr:false (alpha) Y zdr:undefined (unknown); entra beta
+    const j1 = await svc.spawnAgent({
+      task: "zdr-ok",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+    });
+    const r1 = await waitDone(svc, j1.job_id);
+    expect(r1.status).toBe("done");
+    expect(r1.model).toBe("opencode/beta-free");
+    expect(seen).toEqual(["opencode/beta-free"]);
+
+    // 2. exclude_family (case-insensitive) excluye beta -> cae a alpha
+    seen.length = 0;
+    const j2 = await svc.spawnAgent({
+      task: "sin-deepseek",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      exclude_family: "DeepSeek",
+    });
+    const r2 = await waitDone(svc, j2.job_id);
+    expect(r2.status).toBe("done");
+    expect(r2.model).toBe("opencode/alpha-free");
+    expect(seen).toEqual(["opencode/alpha-free"]);
+
+    // 3. Filtros combinados que vacían la lista -> failed con mensaje claro
+    const svc2 = new BridgeService(makeExecutor(), {
+      env: {
+        OPENCODE_BRIDGE_FREE_MODELS: "opencode/alpha-free,opencode/unknown-free,opencode/beta-free",
+      },
+      catalog,
+    });
+    const j3 = await svc2.spawnAgent({
+      task: "sin-candidatos",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+      exclude_family: "deepseek",
+    });
+    const r3 = await waitDone(svc2, j3.job_id);
+    expect(r3.status).toBe("failed");
+    expect(r3.model).toBeUndefined();
+    expect(r3.stderr).toContain("require_zdr=true");
+    expect(r3.stderr).toContain("exclude_family='deepseek'");
+
+    // 4. Catálogo vacío con require_zdr=true falla (fail-closed)
+    const svcCold = new BridgeService(makeExecutor(), {
+      env: { OPENCODE_BRIDGE_FREE_MODELS: "opencode/beta-free" },
+    });
+    const jCold = await svcCold.spawnAgent({
+      task: "zdr-en-frio",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+    });
+    const rCold = await waitDone(svcCold, jCold.job_id);
+    expect(rCold.status).toBe("failed");
+
+    // 5. exclude_family: "go" no excluye opencode-go/glm-5.3 por el prefijo de proveedor
+    seen.length = 0;
+    const svcGoPrefix = new BridgeService(makeExecutor(), {
+      env: { OPENCODE_BRIDGE_PROFILE: "go", OPENCODE_BRIDGE_FAST_MODELS: "opencode-go/glm-5.3" },
+      catalog: {
+        ...catalog,
+        getModelEntriesSync: () => [
+          { model: "opencode-go/glm-5.3", zdr: true, family: "glm" },
+        ],
+      },
+    });
+    const jGo = await svcGoPrefix.spawnAgent({
+      task: "prefijo-go",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+      exclude_family: "go",
+    });
+    const rGo = await waitDone(svcGoPrefix, jGo.job_id);
+    expect(rGo.status).toBe("done");
+    expect(rGo.model).toBe("opencode-go/glm-5.3");
+
+    // 6. OPENCODE_BRIDGE_REQUIRE_ZDR y OPENCODE_BRIDGE_EXCLUDE_MODELS aplican incluso sobre CSV override
+    seen.length = 0;
+    const svcEnvFilters = new BridgeService(makeExecutor(), {
+      env: {
+        OPENCODE_BRIDGE_REQUIRE_ZDR: "true",
+        OPENCODE_BRIDGE_EXCLUDE_MODELS: "beta-free",
+        OPENCODE_BRIDGE_FREE_MODELS:
+          "opencode/alpha-free,opencode/beta-free,opencode/gamma-free",
+      },
+      catalog,
+    });
+    const jEnv = await svcEnvFilters.spawnAgent({
+      task: "env-filters-csv",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const rEnv = await waitDone(svcEnvFilters, jEnv.job_id);
+    expect(rEnv.status).toBe("done");
+    expect(rEnv.model).toBe("opencode/gamma-free");
+
+    // 7. El downgrade a free también respeta los filtros: si vacían, failed
+    const goCatalog = {
+      getEffectiveProfileSync: () => "go" as const,
+      getCachedTiersSync: (profile: "free" | "go") =>
+        profile === "go"
+          ? {
+              free: ["opencode/only-free"],
+              fast: ["opencode-go/only-go"],
+              reasoning: ["opencode-go/only-go"],
+            }
+          : {
+              free: ["opencode/only-free"],
+              fast: ["opencode/only-free"],
+              reasoning: ["opencode/only-free"],
+            },
+      maybeRefreshInBackground: () => {},
+      notifyGoAuthFailure: () => {},
+      getModelEntriesSync: () => [
+        { model: "opencode-go/only-go", zdr: true, family: "goonly" },
+        { model: "opencode/only-free", zdr: true, family: "zephyr" },
+      ],
+    };
+    const tried: string[] = [];
+    const makeGoExecutor = () =>
+      new MockExecutor((input) => {
+        tried.push(input.model);
+        if (input.model.startsWith("opencode-go/")) {
+          return { stdout: "", stderr: "403 provider.auth: Go required" };
+        }
+        return { stdout: "ok-free" };
+      });
+
+    const svc3 = new BridgeService(makeGoExecutor(), {
+      env: {},
+      catalog: goCatalog,
+    });
+    const j4 = await svc3.spawnAgent({
+      task: "downgrade-filtrado-vacio",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+      exclude_family: "zephyr",
+    });
+    const r4 = await waitDone(svc3, j4.job_id);
+    // only-go corre (familia 'goonly'), falla con 403 y el downgrade a free
+    // solo ofrecería only-free (familia 'zephyr') -> lista vacía -> failed
+    expect(r4.status).toBe("failed");
+    expect(r4.model).toBe("opencode-go/only-go");
+    expect(r4.stderr).toContain("Tras el downgrade a free");
+    expect(tried).toEqual(["opencode-go/only-go"]);
+
+    // 8. Con require_zdr y ambos modelos ZDR, el downgrade a free termina done
+    tried.length = 0;
+    const svc4 = new BridgeService(makeGoExecutor(), {
+      env: {},
+      catalog: goCatalog,
+    });
+    const j5 = await svc4.spawnAgent({
+      task: "downgrade-filtrado-ok",
+      tier: "fast",
+      mode: "readonly",
+      repo_path: repo,
+      require_zdr: true,
+    });
+    const r5 = await waitDone(svc4, j5.job_id);
+    expect(r5.status).toBe("done");
+    expect(r5.model).toBe("opencode/only-free");
+    expect(tried).toEqual(["opencode-go/only-go", "opencode/only-free"]);
+  });
+
+  test("23. goAffordable filtra por quotaCostPct <= 15 cuando hay metadata Go (incluye glm-5.3 y kimi-k3.1-pro, excluye argon)", () => {
+    const local = [
+      "opencode-go/hy4-flash",
+      "opencode-go/glm-5.3",
+      "opencode-go/kimi-k3.1-pro",
+      "opencode-go/gemini-4-argon",
+    ];
+    const remote = {
+      "opencode-go": {
+        models: {
+          "hy4-flash": {
+            status: "active",
+            limit: { context: 1000000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 0.07 }, output: { price: 0.281 } } },
+            go: { zdr: true, training: false, monthly_usage: { go: 100 } },
+          },
+          "glm-5.3": {
+            status: "active",
+            limit: { context: 1000000 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 1.4 }, output: { price: 4.4 } } },
+            go: { zdr: true, training: false, monthly_usage: { go: 200 } },
+          },
+          "kimi-k3.1-pro": {
+            status: "active",
+            limit: { context: 1048576 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 2 }, output: { price: 10 } } },
+            go: { zdr: true, training: false, monthly_usage: { go: 60 } },
+          },
+          "gemini-4-argon": {
+            status: "active",
+            limit: { context: 1048576 },
+            capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+            cost: { text: { input: { price: 4 }, output: { price: 20 } } },
+            go: { zdr: false, training: false, monthly_usage: { go: 15 } },
+          },
+        },
+      },
+    };
+
+    const snap = classifyModels(local, remote, {
+      nowUtc: new Date("2026-12-06T13:00:00Z"),
+      profile: "go",
+    });
+
+    expect(snap.tiers.go.fast).toEqual(["opencode-go/hy4-flash"]);
+    expect(snap.tiers.go.reasoning).toEqual([
+      "opencode-go/glm-5.3",
+      "opencode-go/kimi-k3.1-pro",
+    ]);
+    expect(snap.tiers.go.fast).not.toContain("opencode-go/gemini-4-argon");
+    expect(snap.tiers.go.reasoning).not.toContain("opencode-go/gemini-4-argon");
+
+    // Formato real de /inference/go/v1/models (campos anidados bajo entry.go)
+    const nestedSnap = classifyModels(
+      ["opencode-go/glm-5.3"],
+      {
+        "opencode-go": {
+          models: {
+            "glm-5.3": {
+              status: "active",
+              limit: { context: 1000000 },
+              capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+              cost: { text: { input: { price: 1.4 }, output: { price: 4.4 } } },
+            },
+          },
+        },
+      },
+      {
+        nowUtc: new Date("2026-12-06T13:00:00Z"),
+        profile: "go",
+        goModelsById: {
+          "glm-5.3": {
+            id: "glm-5.3",
+            family: "glm",
+            go: { zdr: true, training: false, monthly_usage: { go: 200 } },
+          },
+        },
+      },
+    );
+    const glmEntry = nestedSnap.models.find((m) => m.id === "glm-5.3")!;
+    expect(glmEntry.family).toBe("glm");
+    expect(glmEntry.zdr).toBe(true);
+    expect(glmEntry.goMonthlyLimitUsd).toBe(200);
+    expect(glmEntry.quotaCostPct).toBe(1.075);
+    expect(nestedSnap.tiers.go.reasoning).toContain("opencode-go/glm-5.3");
+  });
+
+  test("24. ModelCatalogManager integra fetchGoModels en paralelo, getModelEntriesSync e invalida caché al cambiar filtros", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-go-meta-cache-"));
+    tempDirs.push(cacheDir);
+    let clock = 1_700_000_000_000;
+    let goFetches = 0;
+
+    const listLocalModels = async () => [
+      "opencode-go/glm-5.3",
+      "opencode-go/grok-4.7",
+    ];
+    const fetchGoModels = async () => {
+      goFetches++;
+      return {
+        "glm-5.3": {
+          id: "glm-5.3",
+          family: "glm",
+          go: { zdr: true, training: false, monthly_usage: { go: 200 } },
+        },
+        "grok-4.7": {
+          id: "grok-4.7",
+          family: "grok",
+          go: { zdr: false, training: false, monthly_usage: { go: 15 } },
+        },
+      };
+    };
+
+    // Aunque fetchRemoteCatalog devuelva null, fetchGoModels corre igual y enriquece heurística
+    const mgr1 = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock,
+      env: { OPENCODE_BRIDGE_PROFILE: "go" },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    const snap1 = await mgr1.getSnapshot();
+    expect(goFetches).toBe(1);
+    expect(mgr1.getModelEntriesSync().map((m) => m.id)).toEqual([
+      "glm-5.3",
+      "grok-4.7",
+    ]);
+    expect(mgr1.getModelEntriesSync().find((m) => m.id === "glm-5.3")?.zdr).toBe(true);
+    expect(mgr1.getModelEntriesSync().find((m) => m.id === "glm-5.3")?.quotaCostPct).toBeDefined();
+
+    // Nueva instancia con mismos filtros usa la caché en disco sin re-consultar
+    const mgrSame = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock + 60_000,
+      env: { OPENCODE_BRIDGE_PROFILE: "go" },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    await mgrSame.getSnapshot();
+    expect(goFetches).toBe(1);
+
+    // Al activar OPENCODE_BRIDGE_REQUIRE_ZDR en el mismo cacheDir, invalida caché y refresca de inmediato
+    const mgrZdr = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock + 120_000,
+      env: {
+        OPENCODE_BRIDGE_PROFILE: "go",
+        OPENCODE_BRIDGE_REQUIRE_ZDR: "true",
+      },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    const snapZdr = await mgrZdr.getSnapshot();
+    expect(goFetches).toBe(2);
+    expect(snapZdr.models.map((m) => m.id)).toEqual(["glm-5.3"]);
+
+    // Al activar OPENCODE_BRIDGE_EXCLUDE_MODELS, vuelve a invalidar caché
+    const mgrExcl = new ModelCatalogManager({
+      cacheDir,
+      now: () => clock + 180_000,
+      env: {
+        OPENCODE_BRIDGE_PROFILE: "go",
+        OPENCODE_BRIDGE_REQUIRE_ZDR: "true",
+        OPENCODE_BRIDGE_EXCLUDE_MODELS: "glm-5.3",
+      },
+      listLocalModels,
+      fetchRemoteCatalog: async () => null,
+      fetchGoModels,
+    });
+    const snapExcl = await mgrExcl.getSnapshot();
+    expect(goFetches).toBe(3);
+    expect(snapExcl.models).toEqual([]);
+  });
 });

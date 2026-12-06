@@ -43,7 +43,7 @@ server.registerTool(
   "spawn_opencode_agent",
   {
     description:
-      "Lanza un subagente OpenCode asíncrono en un git worktree aislado y retorna su job_id inmediatamente.",
+      "Lanza un subagente OpenCode asíncrono en un git worktree aislado (admite filtros opcionales require_zdr y exclude_family) y retorna su job_id inmediatamente.",
     inputSchema: {
       task: z.string().min(1),
       tier: z.enum(["free", "fast", "reasoning"]).optional(),
@@ -52,6 +52,8 @@ server.registerTool(
       repo_path: z.string().optional(),
       context_topic: z.string().optional(),
       use_memory: z.boolean().optional(),
+      require_zdr: z.boolean().optional(),
+      exclude_family: z.string().optional(),
     },
   },
   async (args) => {
