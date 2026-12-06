@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { TelemetryRunStatus } from "./telemetry_store.ts";
 
 export type Tier = "free" | "fast" | "reasoning";
 export type AgentMode = "readonly" | "worker";
@@ -446,6 +447,19 @@ export interface MemoryStoreProvider {
   }): unknown;
 }
 
+export interface TelemetryStoreProvider {
+  recordRun(input: {
+    model: string;
+    tier: string;
+    status: TelemetryRunStatus;
+    durationMs: number;
+  }): void;
+  orderByHealth(
+    models: readonly string[],
+    opts?: { minRuns?: number; minSuccessRate?: number },
+  ): string[];
+}
+
 export class BridgeService {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly env: Record<string, string | undefined>;
@@ -454,6 +468,7 @@ export class BridgeService {
   private readonly maxConcurrent: number;
   private readonly catalog?: CatalogProvider;
   private readonly memory?: MemoryStoreProvider;
+  private readonly telemetry?: TelemetryStoreProvider;
   private activeJobs = 0;
   private readonly waitQueue: Array<() => void> = [];
 
@@ -465,6 +480,7 @@ export class BridgeService {
       maxConcurrent?: number;
       catalog?: CatalogProvider;
       memory?: MemoryStoreProvider;
+      telemetry?: TelemetryStoreProvider;
     },
   ) {
     this.env = opts?.env ?? process.env;
@@ -472,6 +488,7 @@ export class BridgeService {
     this.breaker = new TierCircuitBreaker(this.now);
     this.catalog = opts?.catalog;
     this.memory = opts?.memory;
+    this.telemetry = opts?.telemetry;
     const parsedMax = Number(this.env.OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS);
     this.maxConcurrent =
       opts?.maxConcurrent ??
@@ -546,6 +563,32 @@ export class BridgeService {
     };
   }
 
+  private recordAttempt(
+    model: string,
+    tier: Tier,
+    attemptStart: number,
+    out: SessionRunOutput,
+  ): void {
+    if (!this.telemetry) return;
+    const status: TelemetryRunStatus = out.timedOut
+      ? "timed_out"
+      : out.rateLimited || detectRateLimit(out.stderr)
+        ? "rate_limited"
+        : out.stderr
+          ? "failed"
+          : "ok";
+    try {
+      this.telemetry.recordRun({
+        model,
+        tier,
+        status,
+        durationMs: this.now() - attemptStart,
+      });
+    } catch {
+      // Non-blocking telemetry persistence
+    }
+  }
+
   private async runJob(jobId: string): Promise<void> {
     const job = this.jobs.get(jobId);
     if (!job) return;
@@ -567,6 +610,7 @@ export class BridgeService {
       const cachedTiers = this.catalog?.getCachedTiersSync(profile);
       this.catalog?.maybeRefreshInBackground();
       let models = resolveTierModels(this.env, cachedTiers, profile)[job.tier];
+      models = this.telemetry ? this.telemetry.orderByHealth(models) : models;
       let downgradedToFree = false;
       const ctx =
         this.memory && job.useMemory
@@ -586,6 +630,7 @@ export class BridgeService {
           return;
         }
         job.modelUsed = model;
+        const attemptStart = this.now();
         const out = await this.executor.run({
           worktreeDir,
           repoPath: job.repoPath,
@@ -594,6 +639,7 @@ export class BridgeService {
           mode: job.mode,
           timeoutMs: job.timeoutSec * 1000,
         });
+        this.recordAttempt(model, job.tier, attemptStart, out);
 
         if (out.timedOut) {
           nextStatus = "failed";
@@ -625,6 +671,9 @@ export class BridgeService {
               this.catalog?.getCachedTiersSync("free"),
               "free",
             )[job.tier];
+            models = this.telemetry
+              ? this.telemetry.orderByHealth(models)
+              : models;
             i = -1;
             continue;
           }
