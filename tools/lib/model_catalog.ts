@@ -12,7 +12,11 @@ import {
   type ModelProfile,
   type Tier,
 } from "./bridge_core.ts";
-import { parseCliNdjson } from "./cli_executor.ts";
+import {
+  buildCliArgs,
+  killProcessTree,
+  parseCliNdjson,
+} from "./cli_executor.ts";
 
 export interface GoProbeResult {
   ok: boolean;
@@ -315,15 +319,8 @@ function formatMatrixMarkdown(
     ``,
     `Actualizado: \`${updatedAt}\` | Sonda Go: \`${probeNote}\``,
     ``,
-    `## Nivel A — Flujo por tiers (Antigravity vs OpenCode)`,
-    `| Tarea | Responsable / Tier | Motivo |`,
-    `| :--- | :--- | :--- |`,
-    `| Arquitectura, specs, contratos y \`context.md\` | \`arquitecto\` (\`pro\` / Argon) | Razonamiento profundo; cero edición de código |`,
-    `| Revisión sensible o 2.ª pasada de hallazgos | \`revisor\` (\`pro\` / Argon) | Seguridad, auth, datos y verificación crítica |`,
-    `| Implementación de slices y tests | \`codificador\` (\`inherit\` / Hydrogen) o OpenCode \`fast\`+\`worker\` | Código acotado con verificación |`,
-    `| Exploración iterativa del código | \`explorador\` (\`flash\`) + \`codegraph\`/\`graphify\` | Búsqueda barata solo lectura |`,
-    `| Lectura de volumen, resúmenes y 1.ª pasada media | OpenCode \`free\` + \`readonly\` | Costo $0 en cuota Antigravity; salida ≤4000 chars |`,
-    `| Debugging no trivial tras fallo de \`fast\` | OpenCode \`reasoning\` | Razonamiento económico antes de escalar a Argon |`,
+    `## Nivel A — Catálogo de especialistas (v2)`,
+    `Consulta los perfiles activos por precedencia (\`Proyecto > Global > Built-in\`), permisos y telemetría por especialista invocando \`get_model_matrix(repo_path=..., view="agents")\`.`,
     ``,
     `## Nivel B — Cascadas activas (top por eficiencia)`,
     `| Tier | Orden de cascada (perfil \`${profile}\`) |`,
@@ -664,18 +661,7 @@ async function defaultProbeGoModel(model: string): Promise<GoProbeResult> {
   const opencodeConfigPath = path.resolve(import.meta.dir, "..", "..", "opencode.json");
   try {
     const proc = Bun.spawn(
-      [
-        "opencode",
-        "run",
-        "--standalone",
-        "--format",
-        "json",
-        "--agent",
-        "subagent-readonly",
-        "-m",
-        model,
-        "Reply OK",
-      ],
+      [...buildCliArgs({ mode: "readonly", model }), "Reply OK"],
       {
         env: { ...process.env, OPENCODE_CONFIG: opencodeConfigPath },
         stdin: "ignore",
@@ -686,7 +672,7 @@ async function defaultProbeGoModel(model: string): Promise<GoProbeResult> {
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      proc.kill();
+      void killProcessTree(proc.pid);
     }, 15_000);
     try {
       const [code, stdout, stderr] = await Promise.all([

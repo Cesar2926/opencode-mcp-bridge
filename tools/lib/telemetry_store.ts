@@ -3,6 +3,33 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 
 export type TelemetryRunStatus = "ok" | "failed" | "rate_limited" | "timed_out";
+export type AgentDailyRunStatus = TelemetryRunStatus | "max_steps";
+
+export interface AgentDailyStatsInput {
+  agent: string;
+  model: string;
+  status: AgentDailyRunStatus;
+  steps: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+}
+
+export interface AgentTelemetryStats {
+  runs: number;
+  okRuns: number;
+  maxStepsRuns: number;
+  failedRuns: number;
+  rateLimitedRuns: number;
+  timedOutRuns: number;
+  avgSteps: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalCostUsd: number;
+  models: Record<string, { runs: number; okRuns: number; totalCostUsd: number }>;
+}
 
 export interface ModelTelemetryStats {
   totalRuns: number;
@@ -33,6 +60,28 @@ const DEFAULT_MAX_ROWS = 500;
 const DEFAULT_MIN_RUNS = 3;
 const DEFAULT_MIN_SUCCESS_RATE = 0.6;
 const DEFAULT_WINDOW_MS = 24 * 3_600_000;
+const AGENT_RETENTION_DAYS = 90;
+const MS_PER_DAY = 86_400_000;
+
+function formatUtcDateBucket(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function sanitizeNonNegInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+function sanitizeNonNegFloat(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function round6(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
 
 interface RunRow {
   model: string;
@@ -87,7 +136,204 @@ export class ModelTelemetryStore {
       );
       CREATE INDEX IF NOT EXISTS idx_model_runs_created_at
         ON model_runs(created_at DESC);
+      CREATE TABLE IF NOT EXISTS agent_daily_stats (
+        date_bucket TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        runs INTEGER NOT NULL DEFAULT 0,
+        ok_runs INTEGER NOT NULL DEFAULT 0,
+        max_steps_runs INTEGER NOT NULL DEFAULT 0,
+        failed_runs INTEGER NOT NULL DEFAULT 0,
+        rate_limited_runs INTEGER NOT NULL DEFAULT 0,
+        timed_out_runs INTEGER NOT NULL DEFAULT 0,
+        steps_sum INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (date_bucket, agent, model)
+      );
     `);
+  }
+
+  recordAgentDailyStats(entry: AgentDailyStatsInput): void {
+    const nowMs = this.now();
+    const dateBucket = formatUtcDateBucket(nowMs);
+    const cutoff90d = formatUtcDateBucket(
+      nowMs - (AGENT_RETENTION_DAYS - 1) * MS_PER_DAY,
+    );
+
+    const steps = sanitizeNonNegInt(entry.steps);
+    const inputTokens = sanitizeNonNegInt(entry.inputTokens);
+    const outputTokens = sanitizeNonNegInt(entry.outputTokens);
+    const cacheReadTokens = sanitizeNonNegInt(entry.cacheReadTokens);
+    const costUsd = sanitizeNonNegFloat(entry.costUsd);
+
+    const okInc = entry.status === "ok" ? 1 : 0;
+    const maxStepsInc = entry.status === "max_steps" ? 1 : 0;
+    const failedInc = entry.status === "failed" ? 1 : 0;
+    const rateLimitedInc = entry.status === "rate_limited" ? 1 : 0;
+    const timedOutInc = entry.status === "timed_out" ? 1 : 0;
+
+    this.db
+      .query(
+        `INSERT INTO agent_daily_stats (
+           date_bucket, agent, model,
+           runs, ok_runs, max_steps_runs, failed_runs, rate_limited_runs, timed_out_runs,
+           steps_sum, input_tokens, output_tokens, cache_read_tokens, cost_usd
+         ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(date_bucket, agent, model) DO UPDATE SET
+           runs = runs + 1,
+           ok_runs = ok_runs + excluded.ok_runs,
+           max_steps_runs = max_steps_runs + excluded.max_steps_runs,
+           failed_runs = failed_runs + excluded.failed_runs,
+           rate_limited_runs = rate_limited_runs + excluded.rate_limited_runs,
+           timed_out_runs = timed_out_runs + excluded.timed_out_runs,
+           steps_sum = steps_sum + excluded.steps_sum,
+           input_tokens = input_tokens + excluded.input_tokens,
+           output_tokens = output_tokens + excluded.output_tokens,
+           cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+           cost_usd = cost_usd + excluded.cost_usd`,
+      )
+      .run(
+        dateBucket,
+        entry.agent,
+        entry.model,
+        okInc,
+        maxStepsInc,
+        failedInc,
+        rateLimitedInc,
+        timedOutInc,
+        steps,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        costUsd,
+      );
+
+    this.db
+      .query("DELETE FROM agent_daily_stats WHERE date_bucket < ?")
+      .run(cutoff90d);
+  }
+
+  getAgentStats(days = 7): Record<string, AgentTelemetryStats> {
+    const safeDays = Math.max(
+      1,
+      Math.floor(Number.isFinite(days) ? days : 7),
+    );
+    const cutoffDate = formatUtcDateBucket(
+      this.now() - (safeDays - 1) * MS_PER_DAY,
+    );
+
+    const rows = this.db
+      .query(
+        `SELECT
+           agent,
+           model,
+           SUM(runs) AS runs,
+           SUM(ok_runs) AS ok_runs,
+           SUM(max_steps_runs) AS max_steps_runs,
+           SUM(failed_runs) AS failed_runs,
+           SUM(rate_limited_runs) AS rate_limited_runs,
+           SUM(timed_out_runs) AS timed_out_runs,
+           SUM(steps_sum) AS steps_sum,
+           SUM(input_tokens) AS input_tokens,
+           SUM(output_tokens) AS output_tokens,
+           SUM(cache_read_tokens) AS cache_read_tokens,
+           SUM(cost_usd) AS cost_usd
+         FROM agent_daily_stats
+         WHERE date_bucket >= ?
+         GROUP BY agent, model`,
+      )
+      .all(cutoffDate) as Array<{
+      agent: string;
+      model: string;
+      runs: number;
+      ok_runs: number;
+      max_steps_runs: number;
+      failed_runs: number;
+      rate_limited_runs: number;
+      timed_out_runs: number;
+      steps_sum: number;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      cost_usd: number;
+    }>;
+
+    const acc = new Map<
+      string,
+      {
+        runs: number;
+        okRuns: number;
+        maxStepsRuns: number;
+        failedRuns: number;
+        rateLimitedRuns: number;
+        timedOutRuns: number;
+        stepsSum: number;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        costSum: number;
+        models: Record<string, { runs: number; okRuns: number; totalCostUsd: number }>;
+      }
+    >();
+
+    for (const row of rows) {
+      let cur = acc.get(row.agent);
+      if (!cur) {
+        cur = {
+          runs: 0,
+          okRuns: 0,
+          maxStepsRuns: 0,
+          failedRuns: 0,
+          rateLimitedRuns: 0,
+          timedOutRuns: 0,
+          stepsSum: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          costSum: 0,
+          models: {},
+        };
+        acc.set(row.agent, cur);
+      }
+      cur.runs += row.runs;
+      cur.okRuns += row.ok_runs;
+      cur.maxStepsRuns += row.max_steps_runs;
+      cur.failedRuns += row.failed_runs;
+      cur.rateLimitedRuns += row.rate_limited_runs;
+      cur.timedOutRuns += row.timed_out_runs;
+      cur.stepsSum += row.steps_sum;
+      cur.inputTokens += row.input_tokens;
+      cur.outputTokens += row.output_tokens;
+      cur.cacheReadTokens += row.cache_read_tokens;
+      cur.costSum += row.cost_usd;
+      cur.models[row.model] = {
+        runs: row.runs,
+        okRuns: row.ok_runs,
+        totalCostUsd: round6(row.cost_usd),
+      };
+    }
+
+    const out: Record<string, AgentTelemetryStats> = {};
+    for (const [agent, item] of acc.entries()) {
+      out[agent] = {
+        runs: item.runs,
+        okRuns: item.okRuns,
+        maxStepsRuns: item.maxStepsRuns,
+        failedRuns: item.failedRuns,
+        rateLimitedRuns: item.rateLimitedRuns,
+        timedOutRuns: item.timedOutRuns,
+        avgSteps: item.runs > 0 ? round2(item.stepsSum / item.runs) : 0,
+        inputTokens: item.inputTokens,
+        outputTokens: item.outputTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        totalCostUsd: round6(item.costSum),
+        models: item.models,
+      };
+    }
+    return out;
   }
 
   recordRun(input: {
@@ -198,8 +444,9 @@ export class ModelTelemetryStore {
   }
 
   clear(): { deleted: number } {
-    const res = this.db.query("DELETE FROM model_runs").run();
-    return { deleted: res.changes };
+    const modelRunsRes = this.db.query("DELETE FROM model_runs").run();
+    const agentStatsRes = this.db.query("DELETE FROM agent_daily_stats").run();
+    return { deleted: modelRunsRes.changes + agentStatsRes.changes };
   }
 
   close(): void {

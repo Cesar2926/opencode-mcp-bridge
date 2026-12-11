@@ -6,11 +6,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   BridgeService,
+  buildModelMatrixResponse,
   cleanupStalePatches,
   DEFAULT_TIER_MODELS,
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
   git,
+  isSensitiveUntrackedPath,
   resolveMaxTimeoutSec,
   resolveTierModels,
   type SessionExecutor,
@@ -20,6 +22,8 @@ import {
 import {
   buildCliArgs,
   CliSessionExecutor,
+  compareSemver,
+  createNdjsonAccumulator,
   parseCliNdjson,
 } from "../tools/lib/cli_executor.ts";
 import {
@@ -1064,13 +1068,14 @@ describe("BridgeService & WorktreeManager", () => {
     }
   });
 
-  test("17. buildCliArgs omite task de argv y respeta readonly vs worker (--auto)", () => {
+  test("17. buildCliArgs incluye --archived, omite task de argv y respeta agentName y allowAuto", () => {
     const task = 'tarea "con comillas"\ny saltos de linea';
     const readonlyArgs = buildCliArgs({ mode: "readonly", model: "m-1" });
     expect(readonlyArgs).toEqual([
       "opencode",
       "run",
       "--standalone",
+      "--archived",
       "--format",
       "json",
       "--agent",
@@ -1082,6 +1087,7 @@ describe("BridgeService & WorktreeManager", () => {
     expect(readonlyArgs).not.toContain("--auto");
 
     const workerArgs = buildCliArgs({ mode: "worker", model: "m-2" });
+    expect(workerArgs).toContain("--archived");
     expect(workerArgs).toContain("--auto");
     expect(workerArgs.filter((a) => a === "--auto")).toHaveLength(1);
     expect(workerArgs[workerArgs.indexOf("--agent") + 1]).toBe(
@@ -1089,6 +1095,17 @@ describe("BridgeService & WorktreeManager", () => {
     );
     expect(workerArgs).not.toContain(task);
     expect(workerArgs.lastIndexOf(task)).toBe(-1);
+
+    // Especialista readonly con shell permitido (allowAuto: true) usa su propio nombre y --auto
+    const reviewerArgs = buildCliArgs({
+      mode: "readonly",
+      model: "m-rev",
+      agentName: "reviewer",
+      allowAuto: true,
+    });
+    expect(reviewerArgs[reviewerArgs.indexOf("--agent") + 1]).toBe("reviewer");
+    expect(reviewerArgs).toContain("--auto");
+    expect(reviewerArgs).toContain("--archived");
 
     // Incluso pasando task dentro del input, nunca llega a argv
     const withTask = buildCliArgs({
@@ -1105,6 +1122,7 @@ describe("BridgeService & WorktreeManager", () => {
     );
     expect(prefixed.slice(0, 2)).toEqual(["custom-bin", "arg1"]);
     expect(prefixed).toContain("--auto");
+    expect(prefixed).toContain("--archived");
   });
 
   test("18. CliSessionExecutor envia prompt multilinea >10000 chars por stdin como NDJSON", async () => {
@@ -2092,5 +2110,596 @@ describe("BridgeService & WorktreeManager", () => {
     expect(applied.applied).toBe(true);
     expect(await Bun.file(path.join(repo, "parcial.txt")).text()).toBe("avance 1\n");
     expect(await exists(path.join(os.tmpdir(), `opencode-wt-${job.job_id}`))).toBe(false);
+  });
+
+  test("28. compareSemver y createNdjsonAccumulator (O(1), UTF-8, sanitización y disparo solo en tool-calls)", () => {
+    expect(compareSemver("2.4.9", "2.5.0")).toBeLessThan(0);
+    expect(compareSemver("2.5.0", "2.5.0")).toBe(0);
+    expect(compareSemver("v2.5.0-beta.1", "2.5.0")).toBe(0);
+    expect(compareSemver("2.6.1", "2.5.0")).toBeGreaterThan(0);
+    expect(compareSemver("invalid", "2.5.0")).toBeLessThan(0);
+
+    // Sanitización de step_finish sin tokens/cost y no disparo en reason="length"
+    const accLen = createNdjsonAccumulator(2);
+    expect(
+      accLen.feedLine(JSON.stringify({ type: "step_finish", part: { reason: "tool-calls" } })).hitMaxSteps,
+    ).toBe(false);
+    expect(
+      accLen.feedLine(
+        JSON.stringify({
+          type: "text",
+          part: { messageID: "m1", text: "parcial " },
+        }),
+      ).hitMaxSteps,
+    ).toBe(false);
+    expect(
+      accLen.feedLine(
+        JSON.stringify({
+          type: "text",
+          part: { messageID: "m2", text: "respuesta final ñáéíóú" },
+        }),
+      ).hitMaxSteps,
+    ).toBe(false);
+    expect(
+      accLen.feedLine(
+        JSON.stringify({
+          type: "step_finish",
+          part: {
+            reason: "length",
+            tokens: { input: 100, output: 50, reasoning: 10, cache: { read: 200, write: 40 } },
+            cost: 0.0025,
+          },
+        }),
+      ).hitMaxSteps,
+    ).toBe(false);
+
+    const lenRes = accLen.getResult();
+    expect(lenRes.text).toBe("respuesta final ñáéíóú");
+    expect(lenRes.usage).toEqual({
+      steps: 2,
+      maxSteps: 2,
+      inputTokens: 140,
+      outputTokens: 60,
+      cacheReadTokens: 200,
+      lastStepContextTokens: 340,
+      costUsd: 0.0025,
+      stoppedByMaxSteps: false,
+    });
+
+    // Disparo en reason="tool-calls" al alcanzar maxSteps e ignorar líneas no-JSON tras eventos JSON
+    const accStop = createNdjsonAccumulator(2);
+    expect(accStop.feedLine("ruido previo no json").hitMaxSteps).toBe(false);
+    expect(
+      accStop.feedLine(
+        JSON.stringify({
+          type: "text",
+          part: { messageID: "m1", text: "texto valido" },
+        }),
+      ).hitMaxSteps,
+    ).toBe(false);
+    expect(accStop.feedLine("ruido intercalado {corrupto").hitMaxSteps).toBe(false);
+    expect(
+      accStop.feedLine(
+        JSON.stringify({
+          type: "step_finish",
+          part: { reason: "tool-calls", tokens: { input: 50, output: 5 } },
+        }),
+      ).hitMaxSteps,
+    ).toBe(false);
+    expect(
+      accStop.feedLine(
+        JSON.stringify({
+          type: "step_finish",
+          part: { reason: "tool-calls", tokens: { input: 80, output: 8 } },
+        }),
+      ).hitMaxSteps,
+    ).toBe(true);
+    expect(accStop.getResult().text).toBe("texto valido");
+    expect(accStop.getResult().usage?.stoppedByMaxSteps).toBe(true);
+  });
+
+  test("29. max_steps en BridgeService: parche parcial, fallback stdout_summary, cost fallback, reintentos y aislamiento de model_runs", async () => {
+    const repo = await createTempRepo();
+    const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-28-"));
+    tempDirs.push(emptyHome);
+    const memory = new SubagentMemoryStore({ dbPath: ":memory:" });
+    const telemetry = new ModelTelemetryStore({ dbPath: ":memory:" });
+
+    const goCatalog = {
+      getEffectiveProfileSync: () => "go" as const,
+      getCachedTiersSync: () => ({
+        free: ["opencode/free-x"],
+        fast: ["opencode-go/deepseek-v4.1-flash"],
+        reasoning: ["opencode-go/deepseek-v4.1-flash"],
+      }),
+      maybeRefreshInBackground: () => {},
+      getModelEntriesSync: () => [
+        {
+          model: "opencode-go/deepseek-v4.1-flash",
+          contextK: 200,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+        },
+      ],
+    };
+
+    try {
+      const svc = new BridgeService(
+        new MockExecutor(async (input) => {
+          await Bun.write(path.join(input.worktreeDir, "a.txt"), "cambio parcial\n");
+          return {
+            stdout: "",
+            usage: {
+              steps: 3,
+              maxSteps: 3,
+              inputTokens: 1000,
+              outputTokens: 500,
+              cacheReadTokens: 2000,
+              lastStepContextTokens: 3000,
+              costUsd: 0,
+              stoppedByMaxSteps: true,
+            },
+          };
+        }),
+        { env: {}, catalog: goCatalog, memory, telemetry, homeDir: emptyHome },
+      );
+
+      const spawned = await svc.spawnAgent({
+        agent: "implementer",
+        task: "edita a.txt",
+        max_steps: 3,
+        repo_path: repo,
+        context_topic: "slice-partial",
+      });
+      const res = await waitDone(svc, spawned.job_id);
+      const resWithDiff = svc.getAgentResult(spawned.job_id, { includeDiff: true });
+
+      expect(res.status).toBe("max_steps");
+      expect(res.agent).toBe("implementer");
+      expect(res.agent_source).toBe("builtin");
+      expect(res.stdout_summary).toContain("[max_steps]");
+      expect(resWithDiff.has_patch).toBe(true);
+      expect(resWithDiff.diff_preview).toContain("cambio parcial");
+      expect(resWithDiff.usage).toEqual({
+        steps: 3,
+        max_steps: 3,
+        input_tokens: 1000,
+        output_tokens: 500,
+        cache_read_tokens: 2000,
+        context_pct: 1.5,
+        cost_usd: 0.00045,
+        stopped_by_max_steps: true,
+      });
+
+      const rejected = await svc.applyAgentChanges(spawned.job_id);
+      expect(rejected.applied).toBe(false);
+      expect(rejected.error).toContain("allow_partial: true");
+
+      const applied = await svc.applyAgentChanges(spawned.job_id, {
+        allowPartial: true,
+      });
+      expect(applied.applied).toBe(true);
+      expect(await Bun.file(path.join(repo, "a.txt")).text()).toBe("cambio parcial\n");
+
+      // No contaminó model_runs ni subagent_memory, pero sí registró agent_daily_stats
+      expect(telemetry.getModelStats()["opencode-go/deepseek-v4.1-flash"]).toBeUndefined();
+      expect(memory.search({ repoPath: repo })).toEqual([]);
+      const agentStats = telemetry.getAgentStats(7);
+      expect(agentStats.implementer.maxStepsRuns).toBe(1);
+      expect(agentStats.implementer.totalCostUsd).toBe(0.00045);
+
+      // Reintento: preserva usage del último intento con eventos si el siguiente falla sin eventos
+      let attempt = 0;
+      const retrySvc = new BridgeService(
+        new MockExecutor(() => {
+          attempt++;
+          if (attempt === 1) {
+            return {
+              stdout: "",
+              stderr: "429 rate limit",
+              rateLimited: true,
+              usage: {
+                steps: 1,
+                maxSteps: 5,
+                inputTokens: 400,
+                outputTokens: 50,
+                cacheReadTokens: 0,
+                lastStepContextTokens: 400,
+                costUsd: 0.001,
+                stoppedByMaxSteps: false,
+              },
+            };
+          }
+          return { stdout: "", stderr: "error fatal sin eventos" };
+        }),
+        {
+          env: { OPENCODE_BRIDGE_FAST_MODELS: "m-a,m-b" },
+          homeDir: emptyHome,
+        },
+      );
+      const retrySpawn = await retrySvc.spawnAgent({
+        agent: "scout",
+        tier: "fast",
+        max_steps: 5,
+        repo_path: repo,
+        task: "reintento",
+      });
+      const retryRes = await waitDone(retrySvc, retrySpawn.job_id);
+      expect(retryRes.status).toBe("failed");
+      expect(retryRes.usage?.steps).toBe(1);
+      expect(retryRes.usage?.cost_usd).toBe(0.001);
+
+      // Readonly truncado en max_steps no genera parche
+      const roSvc = new BridgeService(
+        new MockExecutor(async (input) => {
+          await Bun.write(path.join(input.worktreeDir, "a.txt"), "ignorar\n");
+          return {
+            stdout: "avance lectura",
+            usage: {
+              steps: 2,
+              maxSteps: 2,
+              inputTokens: 10,
+              outputTokens: 5,
+              cacheReadTokens: 0,
+              lastStepContextTokens: 10,
+              costUsd: 0,
+              stoppedByMaxSteps: true,
+            },
+          };
+        }),
+        { env: {}, homeDir: emptyHome },
+      );
+      const roSpawn = await roSvc.spawnAgent({
+        agent: "scout",
+        max_steps: 2,
+        repo_path: repo,
+        task: "buscar",
+      });
+      const roRes = await waitDone(roSvc, roSpawn.job_id);
+      expect(roRes.status).toBe("max_steps");
+      expect(roRes.has_patch).toBe(false);
+    } finally {
+      memory.close();
+      telemetry.close();
+    }
+  });
+
+  test("30. spawnAgent validaciones v2, isSensitiveUntrackedPath y limpieza de opencode-cfg-*.json", async () => {
+    const repo = await createTempRepo();
+    const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-29-"));
+    tempDirs.push(emptyHome);
+    const exec29 = new MockExecutor(() => ({ stdout: "ok" }));
+    const svc = new BridgeService(exec29, {
+      env: {},
+      homeDir: emptyHome,
+    });
+
+    await expect(
+      svc.spawnAgent({ agent: "", task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/cadena no vacía/);
+    await expect(
+      svc.spawnAgent({ agent: "   ", task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/cadena no vacía/);
+
+    await expect(
+      svc.spawnAgent({ agent: "no-existe", task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/scout \(builtin\).*!?(?!subagent-readonly)/);
+    try {
+      await svc.spawnAgent({ agent: "no-existe", task: "hola", repo_path: repo });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain("subagent-readonly");
+      expect(msg).not.toContain("subagent-worker");
+    }
+
+    await expect(
+      svc.spawnAgent({ agent: "scout", mode: "worker", task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/Modo incompatible/);
+    await expect(
+      svc.spawnAgent({ agent: "implementer", mode: "readonly", task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/Modo incompatible/);
+    await expect(
+      svc.spawnAgent({ agent: "scout", max_steps: 0, task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/1 y 30/);
+    await expect(
+      svc.spawnAgent({ agent: "scout", max_steps: 31, task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/1 y 30/);
+    await expect(
+      svc.spawnAgent({ agent: "scout", max_steps: 2.5, task: "hola", repo_path: repo }),
+    ).rejects.toThrow(/1 y 30/);
+
+    const overridden = await svc.spawnAgent({
+      agent: "scout",
+      tier: "reasoning",
+      max_steps: 4,
+      task: "override valido",
+      repo_path: repo,
+    });
+    expect(overridden.agent).toBe("scout");
+    expect(overridden.agent_source).toBe("builtin");
+    expect(overridden.tier).toBe("reasoning");
+    expect(overridden.max_steps).toBe(4);
+    await waitDone(svc, overridden.job_id);
+    expect(exec29.calls[0]?.agentName).toBe("_ocb-scout");
+    expect(exec29.calls[0]?.effectiveOpencodeConfig?.agents._ocb_scout).toBeUndefined();
+    expect(exec29.calls[0]?.effectiveOpencodeConfig?.agents["_ocb-scout"]).toBeDefined();
+    expect(exec29.calls[0]?.effectiveOpencodeConfig?.agents.scout).toBeUndefined();
+
+    const legacyRo = await svc.spawnAgent({
+      mode: "readonly",
+      task: "legacy ro",
+      repo_path: repo,
+    });
+    expect(legacyRo.agent).toBe("subagent-readonly");
+    expect(legacyRo.tier).toBe("fast");
+    expect(legacyRo.max_steps).toBe(8);
+    await waitDone(svc, legacyRo.job_id);
+
+    const legacyWorker = await svc.spawnAgent({
+      task: "legacy worker",
+      repo_path: repo,
+    });
+    expect(legacyWorker.agent).toBe("subagent-worker");
+    expect(legacyWorker.max_steps).toBe(15);
+    await waitDone(svc, legacyWorker.job_id);
+
+    expect(isSensitiveUntrackedPath(".env")).toBe(true);
+    expect(isSensitiveUntrackedPath("apps/api/.env.local")).toBe(true);
+    expect(isSensitiveUntrackedPath(".env.example.local")).toBe(true);
+    expect(isSensitiveUntrackedPath("cert.pem")).toBe(true);
+    expect(isSensitiveUntrackedPath(".env.example")).toBe(false);
+    expect(isSensitiveUntrackedPath("apps/api/.env.example")).toBe(false);
+    expect(isSensitiveUntrackedPath("src/index.ts")).toBe(false);
+
+    const tmpStaleDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-stale-"));
+    tempDirs.push(tmpStaleDir);
+    const baseNow = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const oldPatch = path.join(tmpStaleDir, "opencode-patch-old.patch");
+    const oldCfg = path.join(tmpStaleDir, "opencode-cfg-old.json");
+    const freshCfg = path.join(tmpStaleDir, "opencode-cfg-fresh.json");
+    await Bun.write(oldPatch, "diff");
+    await Bun.write(oldCfg, "{}");
+    await Bun.write(freshCfg, "{}");
+    await fs.utimes(oldPatch, new Date(baseNow - 25 * 3_600_000), new Date(baseNow - 25 * 3_600_000));
+    await fs.utimes(oldCfg, new Date(baseNow - 2 * 3_600_000), new Date(baseNow - 2 * 3_600_000));
+    await fs.utimes(freshCfg, new Date(baseNow - 10 * 60_000), new Date(baseNow - 10 * 60_000));
+
+    const deleted = await cleanupStalePatches(24 * 3_600_000, tmpStaleDir, baseNow);
+    expect(deleted).toBe(2);
+    expect(await exists(oldPatch)).toBe(false);
+    expect(await exists(oldCfg)).toBe(false);
+    expect(await exists(freshCfg)).toBe(true);
+  });
+
+  test("31. ModelTelemetryStore agent_daily_stats: UTC, poda 90d, ventana 7d, clear() y exclusión de Go auth downgrade", async () => {
+    const DAY = 86_400_000;
+    const anchor = Date.UTC(2026, 5, 20, 10, 0, 0);
+    let nowMs = anchor - 95 * DAY;
+    const store = new ModelTelemetryStore({
+      dbPath: ":memory:",
+      now: () => nowMs,
+    });
+
+    try {
+      // T - 95d (debe podarse al escribir en T)
+      store.recordAgentDailyStats({
+        agent: "scout",
+        model: "m-old",
+        status: "ok",
+        steps: 2,
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        costUsd: 0.01,
+      });
+
+      // T - 10d (fuera de ventana de 7 días, pero retenido < 90d)
+      nowMs = anchor - 10 * DAY;
+      store.recordAgentDailyStats({
+        agent: "scout",
+        model: "m-1",
+        status: "ok",
+        steps: 4,
+        inputTokens: 500,
+        outputTokens: 50,
+        cacheReadTokens: 100,
+        costUsd: 0.02,
+      });
+
+      // T - 3d
+      nowMs = anchor - 3 * DAY;
+      store.recordAgentDailyStats({
+        agent: "scout",
+        model: "m-1",
+        status: "ok",
+        steps: 3,
+        inputTokens: 300,
+        outputTokens: 30,
+        cacheReadTokens: 200,
+        costUsd: 0.005,
+      });
+
+      // T (hoy) -> poda T - 95d
+      nowMs = anchor;
+      store.recordAgentDailyStats({
+        agent: "scout",
+        model: "m-2",
+        status: "max_steps",
+        steps: 5,
+        inputTokens: 700,
+        outputTokens: 70,
+        cacheReadTokens: 400,
+        costUsd: 0.015,
+      });
+
+      const stats365 = store.getAgentStats(365);
+      expect(stats365.scout.runs).toBe(3);
+      expect(stats365.scout.models["m-old"]).toBeUndefined();
+
+      const stats7 = store.getAgentStats(7);
+      expect(stats7.scout.runs).toBe(2);
+      expect(stats7.scout.okRuns).toBe(1);
+      expect(stats7.scout.maxStepsRuns).toBe(1);
+      expect(stats7.scout.avgSteps).toBe(4);
+      expect(stats7.scout.inputTokens).toBe(1000);
+      expect(stats7.scout.outputTokens).toBe(100);
+      expect(stats7.scout.cacheReadTokens).toBe(600);
+      expect(stats7.scout.totalCostUsd).toBe(0.02);
+      expect(stats7.scout.models["m-1"].runs).toBe(1);
+      expect(stats7.scout.models["m-2"].runs).toBe(1);
+
+      store.recordRun({ model: "m-1", tier: "free", status: "ok", durationMs: 50 });
+      expect(store.clear()).toEqual({ deleted: 4 });
+      expect(store.getAgentStats(365)).toEqual({});
+
+      // Integración con downgrade 403 opencode-go/*: no contamina agent_daily_stats con el modelo Go
+      const repo = await createTempRepo();
+      const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-30-"));
+      tempDirs.push(emptyHome);
+      const goCatalog = {
+        getEffectiveProfileSync: () => "go" as const,
+        getCachedTiersSync: (profile: "free" | "go") =>
+          profile === "go"
+            ? { free: ["opencode/free-fb"], fast: ["opencode-go/go-main"], reasoning: ["opencode-go/go-main"] }
+            : { free: ["opencode/free-fb"], fast: ["opencode/free-fb"], reasoning: ["opencode/free-fb"] },
+        maybeRefreshInBackground: () => {},
+        notifyGoAuthFailure: () => {},
+      };
+      const svc = new BridgeService(
+        new MockExecutor((input) =>
+          input.model.startsWith("opencode-go/")
+            ? { stdout: "", stderr: "403 provider.auth: Go required" }
+            : { stdout: "ok-free" },
+        ),
+        { env: {}, catalog: goCatalog, telemetry: store, homeDir: emptyHome },
+      );
+      const job = await svc.spawnAgent({
+        agent: "scout",
+        tier: "fast",
+        repo_path: repo,
+        task: "downgrade check",
+      });
+      await waitDone(svc, job.job_id);
+      const postStats = store.getAgentStats(7);
+      expect(postStats.scout.models["opencode-go/go-main"]).toBeUndefined();
+      expect(postStats.scout.models["opencode/free-fb"].okRuns).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("32. buildModelMatrixResponse hermético y CliSessionExecutor streaming maxSteps + limpieza OPENCODE_CONFIG", async () => {
+    const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-31-"));
+    tempDirs.push(homeDir);
+    const badDir = path.join(homeDir, ".opencode", "agents");
+    await fs.mkdir(badDir, { recursive: true });
+    await Bun.write(path.join(badDir, "broken.md"), "sin frontmatter");
+    await Bun.write(
+      path.join(badDir, "custom.md"),
+      "---\nname: sql-auditor\ndescription: Audita SQL\n---\nRevisa consultas.",
+    );
+
+    let snapshotCalls = 0;
+    const mockCatalog = {
+      getSnapshot: async () => {
+        snapshotCalls++;
+        return {
+          accessMode: "free" as const,
+          profile: "free" as const,
+          profileSource: "auto" as const,
+          goDetection: { checked: false, available: false, reason: "test" },
+          updatedAt: "2026-12-10T00:00:00Z",
+          source: "defaults+heuristic",
+          envVars: {},
+          tiers: {
+            free: { free: ["opencode/f1"], fast: ["opencode/f1"], reasoning: ["opencode/f1"] },
+            go: { free: ["opencode/f1"], fast: ["opencode/f1"], reasoning: ["opencode/f1"] },
+          },
+          matrixMarkdown: "# matrix",
+        };
+      },
+      getCachePaths: () => ({ catalogPath: "/tmp/cat.json" }),
+    };
+
+    const builtinDir = path.resolve(import.meta.dir, "..", "agents");
+    const agentsOnly = await buildModelMatrixResponse({
+      view: "agents",
+      env: { REPO_PATH: "/no-debe-usarse" },
+      homeDir,
+      builtinDir,
+      catalog: mockCatalog,
+    });
+    expect(snapshotCalls).toBe(0);
+    expect(agentsOnly.view).toBe("agents");
+    expect(agentsOnly.repo_path).toBeUndefined();
+    const list = agentsOnly.agents as Array<{ name: string; source: string }>;
+    expect(list.some((a) => a.name === "sql-auditor" && a.source === "global")).toBe(true);
+    expect(list.some((a) => a.name === "scout" && a.source === "builtin")).toBe(true);
+    expect(list.some((a) => a.name === "subagent-readonly" || a.name === "subagent-worker")).toBe(false);
+    expect((agentsOnly.warnings as Array<{ filePath: string }>).length).toBe(1);
+
+    const fullRes = await buildModelMatrixResponse({
+      view: "full",
+      env: {},
+      homeDir,
+      builtinDir,
+      catalog: mockCatalog,
+      telemetry: {
+        getModelStats: () => ({}),
+        getAgentStats: () => ({ scout: { runs: 1, okRuns: 1, maxStepsRuns: 0, failedRuns: 0, rateLimitedRuns: 0, timedOutRuns: 0, avgSteps: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, totalCostUsd: 0, models: {} } }),
+      },
+    });
+    expect(snapshotCalls).toBe(1);
+    expect(fullRes.matrix_markdown).toBe("# matrix");
+    expect((fullRes.telemetry_by_agent as Record<string, { runs: number }>).scout.runs).toBe(1);
+
+    // CliSessionExecutor streaming con script mock que emite step_finish tool-calls y espera
+    const repo = await createTempRepo();
+    const scriptPath = path.join(os.tmpdir(), `mock-stream-${crypto.randomUUID()}.ts`);
+    tempFiles.push(scriptPath);
+    await Bun.write(
+      scriptPath,
+      [
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "1", text: "paso 1" } }));',
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "tool-calls", tokens: { input: 20, output: 5 }, cost: 0.001 } }));',
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "tool-calls", tokens: { input: 30, output: 5 }, cost: 0.002 } }));',
+        "await Bun.sleep(5000);",
+      ].join("\n"),
+    );
+
+    const exec = new CliSessionExecutor([process.execPath, scriptPath]);
+    const cfgJobId = `test-cfg-${crypto.randomUUID()}`;
+    const expectedCfgPath = path.join(os.tmpdir(), `opencode-cfg-${cfgJobId}.json`);
+    const t0 = Date.now();
+    const runOut = await exec.run({
+      worktreeDir: repo,
+      repoPath: repo,
+      task: "streaming test",
+      model: "m-1",
+      mode: "readonly",
+      timeoutMs: 10_000,
+      jobId: cfgJobId,
+      agentName: "scout",
+      maxSteps: 2,
+      effectiveOpencodeConfig: {
+        $schema: "https://opencode.ai/config.json",
+        agents: {
+          scout: {
+            mode: "subagent",
+            description: "scout",
+            system: "sys",
+            permissions: [{ action: "*", resource: "*", effect: "deny" }],
+          },
+        },
+      },
+    });
+
+    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(runOut.stderr).toBeUndefined();
+    expect(runOut.stdout).toBe("paso 1");
+    expect(runOut.usage?.stoppedByMaxSteps).toBe(true);
+    expect(runOut.usage?.steps).toBe(2);
+    expect(runOut.usage?.inputTokens).toBe(50);
+    expect(await exists(expectedCfgPath)).toBe(false);
   });
 });

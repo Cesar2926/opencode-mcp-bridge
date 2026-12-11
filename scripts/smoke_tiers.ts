@@ -37,17 +37,19 @@ async function runReadonlyJob(
   tier: Tier,
   repo: string,
   task: string,
+  agent?: string,
 ) {
   const t0 = Date.now();
   const spawned = await svc.spawnAgent({
     task,
     tier,
-    mode: "readonly",
+    ...(agent ? { agent } : { mode: "readonly" }),
     timeout_sec: 120,
     repo_path: repo,
   });
   const result = await waitJob(svc, spawned.job_id);
   return {
+    agent: result.agent,
     tier,
     model: result.model ?? DEFAULT_TIER_MODELS[tier][0],
     status: result.status,
@@ -55,6 +57,7 @@ async function runReadonlyJob(
     has_patch: result.has_patch,
     latency_ms: Date.now() - t0,
     summary: result.stdout_summary.slice(0, 200),
+    ...(result.usage ? { usage: result.usage } : {}),
     ...(result.stderr ? { stderr: result.stderr } : {}),
   };
 }
@@ -102,6 +105,21 @@ try {
     parallel.some(
       (p) => p.status !== "done" || !p.summary.toUpperCase().includes("OK"),
     )
+  ) {
+    exitCode = 1;
+  }
+
+  // Verificación v2 con especialista built-in (scout)
+  const scoutCheck = await runReadonlyJob(
+    svc,
+    "free",
+    repo,
+    "Responde únicamente con la palabra OK. No edites archivos.",
+    "scout",
+  );
+  if (
+    scoutCheck.status !== "done" ||
+    !scoutCheck.summary.toUpperCase().includes("OK")
   ) {
     exitCode = 1;
   }
@@ -156,7 +174,13 @@ try {
   const applied =
     workerRes.status === "done" && workerRes.has_patch
       ? await svc.applyAgentChanges(spawnedWorker.job_id)
-      : { applied: false, error: "sin parche o fallido" };
+      : {
+          applied: false,
+          error:
+            workerRes.status === "max_steps"
+              ? "job truncado en max_steps (parcial, no aplicado en smoke)"
+              : "sin parche o fallido",
+        };
 
   let verifiedAdd: number | null = null;
   if (applied.applied) {
@@ -201,12 +225,14 @@ try {
         profile_source: snap.profileSource,
         go_detection: snap.goDetection,
         results,
+        scout_check: scoutCheck,
         parallel,
         permission_block: {
           ...permCheck,
           forbidden_created: forbiddenCreated,
         },
         worker_e2e: {
+          agent: workerRes.agent,
           model: workerRes.model,
           status: workerRes.status,
           polls: workerPolls,
@@ -215,6 +241,7 @@ try {
           has_diff_preview: Boolean(workerRes.diff_preview),
           applied: applied.applied,
           verified_add: verifiedAdd,
+          ...(workerRes.usage ? { usage: workerRes.usage } : {}),
           ...(workerRes.stderr ? { stderr: workerRes.stderr } : {}),
         },
         worktree_count: worktrees.length,

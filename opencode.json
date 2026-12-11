@@ -1,74 +1,85 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "agent": {
+  "agents": {
     "subagent-readonly": {
       "mode": "subagent",
       "description": "Subagente de solo lectura dentro del worktree temporal.",
-      "permission": {
-        "*": "deny",
-        "read": {
-          "*": "allow",
-          "**/.env*": "deny",
-          "**/*.key": "deny",
-          "**/*.pem": "deny"
-        },
-        "glob": "allow",
-        "grep": "allow",
-        "list": "allow"
-      }
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "list", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "**/.env*", "effect": "deny" },
+        { "action": "read", "resource": "*.key", "effect": "deny" },
+        { "action": "read", "resource": "**/*.key", "effect": "deny" },
+        { "action": "read", "resource": "*.pem", "effect": "deny" },
+        { "action": "read", "resource": "**/*.pem", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "read", "resource": "**/.env.example", "effect": "allow" },
+        { "action": "grep", "resource": "*.env", "effect": "deny" },
+        { "action": "grep", "resource": "*.env.*", "effect": "deny" },
+        { "action": "grep", "resource": "**/.env*", "effect": "deny" },
+        { "action": "grep", "resource": "*.key", "effect": "deny" },
+        { "action": "grep", "resource": "**/*.key", "effect": "deny" },
+        { "action": "grep", "resource": "*.pem", "effect": "deny" },
+        { "action": "grep", "resource": "**/*.pem", "effect": "deny" },
+        { "action": "grep", "resource": "*.env.example", "effect": "allow" },
+        { "action": "grep", "resource": "**/.env.example", "effect": "allow" },
+        { "action": "external_directory", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" }
+      ]
     },
     "subagent-worker": {
       "mode": "subagent",
       "description": "Subagente con edición y shell restringidos al worktree temporal.",
-      "permission": {
-        "*": "deny",
-        "read": {
-          "*": "allow",
-          "**/.env*": "deny",
-          "**/*.key": "deny",
-          "**/*.pem": "deny"
-        },
-        "glob": "allow",
-        "grep": "allow",
-        "list": "allow",
-        "write": "allow",
-        "edit": "allow",
-        "bash": {
-          "*": "allow",
-          "git commit*": "deny",
-          "git push*": "deny",
-          "rm -rf*": "deny",
-          "rm -fr*": "deny",
-          "Remove-Item*": "deny",
-          "del /s*": "deny",
-          "rmdir /s*": "deny",
-          "git reset --hard*": "deny",
-          "git clean*": "deny",
-          "ssh*": "deny",
-          "scp*": "deny",
-          "rsync*": "deny",
-          "sftp*": "deny"
-        },
-        "shell": {
-          "*": "allow",
-          "git commit*": "deny",
-          "git push*": "deny",
-          "rm -rf*": "deny",
-          "rm -fr*": "deny",
-          "Remove-Item*": "deny",
-          "del /s*": "deny",
-          "rmdir /s*": "deny",
-          "git reset --hard*": "deny",
-          "git clean*": "deny",
-          "ssh*": "deny",
-          "scp*": "deny",
-          "rsync*": "deny",
-          "sftp*": "deny"
-        },
-        "external_directory": "deny",
-        "question": "deny",
-        "subagent": "deny"
-      }
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "list", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "**/.env*", "effect": "deny" },
+        { "action": "read", "resource": "*.key", "effect": "deny" },
+        { "action": "read", "resource": "**/*.key", "effect": "deny" },
+        { "action": "read", "resource": "*.pem", "effect": "deny" },
+        { "action": "read", "resource": "**/*.pem", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "read", "resource": "**/.env.example", "effect": "allow" },
+        { "action": "grep", "resource": "*.env", "effect": "deny" },
+        { "action": "grep", "resource": "*.env.*", "effect": "deny" },
+        { "action": "grep", "resource": "**/.env*", "effect": "deny" },
+        { "action": "grep", "resource": "*.key", "effect": "deny" },
+        { "action": "grep", "resource": "**/*.key", "effect": "deny" },
+        { "action": "grep", "resource": "*.pem", "effect": "deny" },
+        { "action": "grep", "resource": "**/*.pem", "effect": "deny" },
+        { "action": "grep", "resource": "*.env.example", "effect": "allow" },
+        { "action": "grep", "resource": "**/.env.example", "effect": "allow" },
+        { "action": "external_directory", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git commit*", "effect": "deny" },
+        { "action": "shell", "resource": "git push*", "effect": "deny" },
+        { "action": "shell", "resource": "rm -rf*", "effect": "deny" },
+        { "action": "shell", "resource": "rm -fr*", "effect": "deny" },
+        { "action": "shell", "resource": "Remove-Item*", "effect": "deny" },
+        { "action": "shell", "resource": "del /s*", "effect": "deny" },
+        { "action": "shell", "resource": "rmdir /s*", "effect": "deny" },
+        { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
+        { "action": "shell", "resource": "git clean*", "effect": "deny" },
+        { "action": "shell", "resource": "ssh*", "effect": "deny" },
+        { "action": "shell", "resource": "scp*", "effect": "deny" },
+        { "action": "shell", "resource": "rsync*", "effect": "deny" },
+        { "action": "shell", "resource": "sftp*", "effect": "deny" }
+      ]
     }
   }
 }

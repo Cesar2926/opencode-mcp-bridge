@@ -3,9 +3,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   BridgeService,
+  buildModelMatrixResponse,
   cleanupStalePatches,
   resolveRepo,
-  resolveTierModels,
 } from "./lib/bridge_core.ts";
 import { createDefaultExecutor } from "./lib/cli_executor.ts";
 import { ModelCatalogManager } from "./lib/model_catalog.ts";
@@ -28,7 +28,7 @@ const service = new BridgeService(createDefaultExecutor(), {
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
 function ok(data: unknown) {
@@ -49,11 +49,13 @@ server.registerTool(
   "spawn_opencode_agent",
   {
     description:
-      "Lanza un subagente OpenCode asíncrono en un git worktree aislado (admite filtros opcionales require_zdr y exclude_family) y retorna su job_id inmediatamente.",
+      "Lanza un subagente OpenCode especializado (`agent`) o por modo en un git worktree aislado con presupuesto `max_steps` (1..30) y filtros opcionales (`require_zdr`, `exclude_family`); retorna `job_id` inmediatamente.",
     inputSchema: {
       task: z.string().min(1),
+      agent: z.string().trim().min(1).optional(),
       tier: z.enum(["free", "fast", "reasoning"]).optional(),
       mode: z.enum(["readonly", "worker"]).optional(),
+      max_steps: z.number().int().min(1).max(30).optional(),
       timeout_sec: z.number().int().optional(),
       repo_path: z.string().optional(),
       context_topic: z.string().optional(),
@@ -75,7 +77,7 @@ server.registerTool(
   "get_agent_result",
   {
     description:
-      "Consulta el estado, salida resumida (<=4000 chars) y diff --stat de un job de OpenCode; admite long-poll con wait_sec (0..60) e include_diff (diff_preview <= 8000 chars).",
+      "Consulta el estado (`running`, `done`, `max_steps`, `failed`, `rate_limited`), especialista (`agent`), bloque `usage` compacto, salida resumida (<=4000 chars) y diff --stat; admite long-poll `wait_sec` (0..60) e `include_diff`.",
     inputSchema: {
       job_id: z.string().min(1),
       wait_sec: z.number().int().min(0).max(60).optional(),
@@ -99,14 +101,19 @@ server.registerTool(
   "apply_agent_changes",
   {
     description:
-      "Valida con git apply --check y aplica sobre el repositorio destino el parche generado por un job worker.",
+      "Valida con git apply --check y aplica sobre el repositorio destino el parche de un job worker (`done`, o `max_steps` únicamente con `allow_partial: true`).",
     inputSchema: {
       job_id: z.string().min(1),
+      allow_partial: z.boolean().optional(),
     },
   },
-  async ({ job_id }) => {
+  async ({ job_id, allow_partial }) => {
     try {
-      return ok(await service.applyAgentChanges(job_id));
+      return ok(
+        await service.applyAgentChanges(job_id, {
+          allowPartial: allow_partial,
+        }),
+      );
     } catch (err) {
       return fail(err);
     }
@@ -117,34 +124,26 @@ server.registerTool(
   "get_model_matrix",
   {
     description:
-      "Devuelve la matriz de selección eficiente de tokens, cascadas activas por tier, variables generadas, cooldowns en curso y telemetría local de salud/latencia.",
+      "Devuelve el catálogo de agentes descubiertos (`view: 'agents'`) o la matriz completa de modelos, cascadas, cooldowns, agentes y telemetría multi-día por especialista (`view: 'full'`).",
     inputSchema: {
+      repo_path: z.string().optional(),
+      view: z.enum(["full", "agents"]).optional(),
       refresh: z.boolean().optional(),
     },
   },
-  async ({ refresh }) => {
+  async ({ repo_path, view, refresh }) => {
     try {
-      const snap = await catalog.getSnapshot({ refresh });
-      let modelTelemetry: Record<string, unknown> = {};
-      try {
-        modelTelemetry = telemetry.getModelStats();
-      } catch {
-        modelTelemetry = {};
-      }
-      return ok({
-        access_mode: snap.accessMode,
-        profile: snap.profile,
-        profile_source: snap.profileSource,
-        go_detection: snap.goDetection,
-        updated_at: snap.updatedAt,
-        source: snap.source,
-        env_vars: snap.envVars,
-        tiers: resolveTierModels(process.env, snap.tiers[snap.profile], snap.profile),
-        cooldowns: service.getCooldowns(),
-        cache_files: catalog.getCachePaths(),
-        matrix_markdown: snap.matrixMarkdown,
-        telemetry: modelTelemetry,
-      });
+      return ok(
+        await buildModelMatrixResponse({
+          repoPath: repo_path,
+          view,
+          refresh,
+          env: process.env,
+          catalog,
+          telemetry,
+          getCooldowns: () => service.getCooldowns(),
+        }),
+      );
     } catch (err) {
       return fail(err);
     }

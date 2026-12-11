@@ -2,11 +2,40 @@ import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { TelemetryRunStatus } from "./telemetry_store.ts";
+import {
+  buildEffectiveOpencodeConfig,
+  discoverAgents,
+  toCompiledAgentId,
+  type AgentDiscoveryWarning,
+  type AgentSource,
+  type OpencodeEffectiveConfig,
+} from "./agent_registry.ts";
+import type {
+  AgentDailyRunStatus,
+  AgentDailyStatsInput,
+  AgentTelemetryStats,
+  TelemetryRunStatus,
+} from "./telemetry_store.ts";
 
 export type Tier = "free" | "fast" | "reasoning";
 export type AgentMode = "readonly" | "worker";
-export type JobStatus = "running" | "done" | "failed" | "rate_limited";
+export type JobStatus =
+  | "running"
+  | "done"
+  | "max_steps"
+  | "failed"
+  | "rate_limited";
+
+export interface SessionUsage {
+  steps: number;
+  maxSteps?: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  lastStepContextTokens: number;
+  costUsd: number;
+  stoppedByMaxSteps: boolean;
+}
 
 export interface SessionRunInput {
   worktreeDir: string;
@@ -15,6 +44,11 @@ export interface SessionRunInput {
   model: string;
   mode: AgentMode;
   timeoutMs: number;
+  jobId?: string;
+  agentName?: string;
+  allowAuto?: boolean;
+  maxSteps?: number;
+  effectiveOpencodeConfig?: OpencodeEffectiveConfig;
 }
 
 export interface SessionRunOutput {
@@ -22,6 +56,7 @@ export interface SessionRunOutput {
   stderr?: string;
   rateLimited?: boolean;
   timedOut?: boolean;
+  usage?: SessionUsage;
 }
 
 export interface SessionExecutor {
@@ -77,6 +112,12 @@ const SENSITIVE_PATH_RE = /(^|[\\/])\.env($|\.|[\\/])|\.(key|pem)$/i;
 const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
 const AUTH_ERROR_RE =
   /\b401\b|\b403\b|provider\.auth|subscription|invalid credential|unauthorized/i;
+
+export function isSensitiveUntrackedPath(rel: string): boolean {
+  return (
+    SENSITIVE_PATH_RE.test(rel) && !/(^|[\\/])\.env\.example$/i.test(rel)
+  );
+}
 
 export function parseBoolEnv(raw?: string): boolean {
   return ["1", "true"].includes(raw?.trim().toLowerCase() ?? "");
@@ -261,7 +302,7 @@ export async function createWorktree(
     let copiedCount = 0;
     for (const rel of candidates) {
       if (copiedCount >= MAX_UNTRACKED_FILES) break;
-      if (SENSITIVE_PATH_RE.test(rel)) continue;
+      if (isSensitiveUntrackedPath(rel)) continue;
       if (rel.split(/[\\/]/).includes("..")) continue;
       const src = path.join(repoPath, rel);
       try {
@@ -310,16 +351,20 @@ export async function cleanupStalePatches(
   maxAgeMs = 24 * 3_600_000,
   dir = os.tmpdir(),
   nowMs = Date.now(),
+  cfgMaxAgeMs = Math.min(maxAgeMs, 3_600_000),
 ): Promise<number> {
   let deleted = 0;
   try {
     const names = await fs.readdir(dir);
     for (const name of names) {
-      if (!/^opencode-patch-.+\.patch$/.test(name)) continue;
+      const isPatch = /^opencode-patch-.+\.patch$/.test(name);
+      const isCfg = /^opencode-cfg-.+\.json$/.test(name);
+      if (!isPatch && !isCfg) continue;
+      const threshold = isPatch ? maxAgeMs : cfgMaxAgeMs;
       const fullPath = path.join(dir, name);
       try {
         const st = await fs.stat(fullPath);
-        if (nowMs - st.mtimeMs >= maxAgeMs) {
+        if (nowMs - st.mtimeMs >= threshold) {
           await fs.unlink(fullPath);
           deleted++;
         }
@@ -419,8 +464,13 @@ interface JobRecord {
   jobId: string;
   repoPath: string;
   task: string;
+  agentName: string;
+  agentSource: AgentSource;
   tier: Tier;
   mode: AgentMode;
+  maxSteps: number;
+  allowAuto: boolean;
+  effectiveOpencodeConfig: OpencodeEffectiveConfig;
   timeoutSec: number;
   contextTopic?: string;
   useMemory: boolean;
@@ -428,6 +478,8 @@ interface JobRecord {
   exclude_family?: string;
   status: JobStatus;
   modelUsed?: string;
+  contextK?: number;
+  usage?: SessionUsage;
   stdoutSummary: string;
   stderr?: string;
   timedOut?: boolean;
@@ -445,10 +497,38 @@ function truncateSummary(text: string): string {
     : text;
 }
 
+function round6(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function enrichUsageCost(
+  usage: SessionUsage,
+  model: string,
+  entries: readonly CatalogModelSummary[],
+): { usage: SessionUsage; contextK?: number } {
+  const entry = entries.find((e) => e.model === model);
+  let costUsd = Number.isFinite(usage.costUsd) ? Math.max(0, usage.costUsd) : 0;
+  if (costUsd === 0 && model.startsWith("opencode-go/")) {
+    const inPrice = entry?.inputPrice ?? 0;
+    const outPrice = entry?.outputPrice ?? 0;
+    costUsd =
+      (usage.inputTokens * inPrice + usage.outputTokens * outPrice) / 1_000_000;
+  }
+  return {
+    usage: {
+      ...usage,
+      costUsd: round6(costUsd),
+    },
+    contextK: entry?.contextK,
+  };
+}
+
 export interface SpawnInput {
   task: string;
+  agent?: string;
   tier?: Tier;
   mode?: AgentMode;
+  max_steps?: number;
   timeout_sec?: number;
   repo_path?: string;
   context_topic?: string;
@@ -461,6 +541,9 @@ export interface CatalogModelSummary {
   model: string;
   family?: string;
   zdr?: boolean;
+  contextK?: number;
+  inputPrice?: number;
+  outputPrice?: number;
 }
 
 export interface CatalogProvider {
@@ -545,6 +628,7 @@ export interface TelemetryStoreProvider {
     models: readonly string[],
     opts?: { minRuns?: number; minSuccessRate?: number; windowMs?: number },
   ): string[];
+  recordAgentDailyStats?(entry: AgentDailyStatsInput): void;
 }
 
 export class BridgeService {
@@ -556,6 +640,8 @@ export class BridgeService {
   private readonly catalog?: CatalogProvider;
   private readonly memory?: MemoryStoreProvider;
   private readonly telemetry?: TelemetryStoreProvider;
+  private readonly homeDir?: string;
+  private readonly builtinDir?: string;
   private activeJobs = 0;
   private readonly waitQueue: Array<() => void> = [];
 
@@ -568,6 +654,8 @@ export class BridgeService {
       catalog?: CatalogProvider;
       memory?: MemoryStoreProvider;
       telemetry?: TelemetryStoreProvider;
+      homeDir?: string;
+      builtinDir?: string;
     },
   ) {
     this.env = opts?.env ?? process.env;
@@ -576,6 +664,8 @@ export class BridgeService {
     this.catalog = opts?.catalog;
     this.memory = opts?.memory;
     this.telemetry = opts?.telemetry;
+    this.homeDir = opts?.homeDir;
+    this.builtinDir = opts?.builtinDir;
     const parsedMax = Number(this.env.OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS);
     this.maxConcurrent =
       opts?.maxConcurrent ??
@@ -609,14 +699,6 @@ export class BridgeService {
     const task = input.task?.trim();
     if (!task) throw new Error("task debe ser una cadena no vacía.");
 
-    const tier = input.tier ?? "fast";
-    if (!["free", "fast", "reasoning"].includes(tier)) {
-      throw new Error(`tier inválido: ${tier}`);
-    }
-    const mode = input.mode ?? "worker";
-    if (!["readonly", "worker"].includes(mode)) {
-      throw new Error(`mode inválido: ${mode}`);
-    }
     const maxTimeoutSec = resolveMaxTimeoutSec(this.env);
     const timeoutSec = input.timeout_sec ?? Math.min(120, maxTimeoutSec);
     if (
@@ -630,13 +712,71 @@ export class BridgeService {
     }
 
     const repoPath = await resolveRepo(input.repo_path, this.env);
+    const { agents } = discoverAgents({
+      repoPath,
+      homeDir: this.homeDir,
+      builtinDir: this.builtinDir,
+    });
+
+    if (input.agent !== undefined && !input.agent.trim()) {
+      throw new Error("agent debe ser una cadena no vacía.");
+    }
+    const requestedAgent = input.agent?.trim();
+    let profile;
+    if (requestedAgent) {
+      profile = agents.get(requestedAgent);
+      if (!profile || profile.isLegacyAlias) {
+        const available = [...agents.values()]
+          .filter((a) => !a.isLegacyAlias)
+          .map((a) => `${a.name} (${a.source})`)
+          .join(", ");
+        throw new Error(
+          `Agente desconocido: '${requestedAgent}'. Disponibles: ${available || "ninguno"}.`,
+        );
+      }
+      if (input.mode !== undefined && input.mode !== profile.mode) {
+        throw new Error(
+          `Modo incompatible para el agente '${profile.name}': declaró '${profile.mode}', pero se pasó '${input.mode}'.`,
+        );
+      }
+    } else {
+      const legacyMode = input.mode ?? "worker";
+      if (!["readonly", "worker"].includes(legacyMode)) {
+        throw new Error(`mode inválido: ${legacyMode}`);
+      }
+      const aliasName =
+        legacyMode === "readonly" ? "subagent-readonly" : "subagent-worker";
+      profile = agents.get(aliasName)!;
+    }
+
+    const tier = input.tier ?? profile.defaultTier;
+    if (!["free", "fast", "reasoning"].includes(tier)) {
+      throw new Error(`tier inválido: ${tier}`);
+    }
+
+    const maxSteps = input.max_steps ?? profile.maxSteps;
+    if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 30) {
+      throw new Error("max_steps debe ser un entero entre 1 y 30.");
+    }
+
+    const allowAuto = profile.mode === "worker" || profile.hasShellAllow;
+    const effectiveOpencodeConfig = buildEffectiveOpencodeConfig(
+      profile,
+      maxSteps,
+    );
+
     const jobId = crypto.randomUUID();
     this.jobs.set(jobId, {
       jobId,
       repoPath,
       task,
+      agentName: profile.name,
+      agentSource: profile.source,
       tier,
-      mode,
+      mode: profile.mode,
+      maxSteps,
+      allowAuto,
+      effectiveOpencodeConfig,
       timeoutSec,
       contextTopic: input.context_topic?.trim() || undefined,
       useMemory: input.use_memory ?? true,
@@ -653,8 +793,11 @@ export class BridgeService {
     return {
       job_id: jobId,
       status: "running" as const,
+      agent: profile.name,
+      agent_source: profile.source,
       tier,
-      mode,
+      mode: profile.mode,
+      max_steps: maxSteps,
       repo_path: repoPath,
     };
   }
@@ -673,8 +816,7 @@ export class BridgeService {
     tier: Tier,
     attemptStart: number,
     out: SessionRunOutput,
-  ): void {
-    if (!this.telemetry) return;
+  ): TelemetryRunStatus {
     const status: TelemetryRunStatus = out.timedOut
       ? "timed_out"
       : out.rateLimited || detectRateLimit(out.stderr)
@@ -682,15 +824,41 @@ export class BridgeService {
         : out.stderr
           ? "failed"
           : "ok";
+    if (this.telemetry) {
+      try {
+        this.telemetry.recordRun({
+          model,
+          tier,
+          status,
+          durationMs: this.now() - attemptStart,
+        });
+      } catch {
+        // Non-blocking telemetry persistence
+      }
+    }
+    return status;
+  }
+
+  private recordDailyAttempt(
+    agent: string,
+    model: string,
+    status: AgentDailyRunStatus,
+    usage?: SessionUsage,
+  ): void {
+    if (!this.telemetry?.recordAgentDailyStats) return;
     try {
-      this.telemetry.recordRun({
+      this.telemetry.recordAgentDailyStats({
+        agent,
         model,
-        tier,
         status,
-        durationMs: this.now() - attemptStart,
+        steps: usage?.steps ?? 0,
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.outputTokens ?? 0,
+        cacheReadTokens: usage?.cacheReadTokens ?? 0,
+        costUsd: usage?.costUsd ?? 0,
       });
     } catch {
-      // Non-blocking telemetry persistence
+      // Registro best-effort sin abortar el job
     }
   }
 
@@ -763,7 +931,42 @@ export class BridgeService {
           model,
           mode: job.mode,
           timeoutMs: job.timeoutSec * 1000,
+          jobId: job.jobId,
+          agentName: toCompiledAgentId(job.agentName),
+          allowAuto: job.allowAuto,
+          maxSteps: job.maxSteps,
+          effectiveOpencodeConfig: job.effectiveOpencodeConfig,
         });
+        const entriesNow =
+          this.catalog?.getModelEntriesSync?.() ?? catalogEntries;
+        let enrichedAttemptUsage: SessionUsage | undefined;
+        if (out.usage) {
+          const enriched = enrichUsageCost(out.usage, model, entriesNow);
+          enrichedAttemptUsage = enriched.usage;
+          job.usage = enriched.usage;
+          job.contextK = enriched.contextK;
+        }
+
+        if (out.usage?.stoppedByMaxSteps) {
+          this.recordDailyAttempt(
+            job.agentName,
+            model,
+            "max_steps",
+            enrichedAttemptUsage,
+          );
+          const rawOut = out.stdout?.trim();
+          job.stdoutSummary = rawOut
+            ? truncateSummary(out.stdout)
+            : `[max_steps] Subagente detenido tras alcanzar el límite de ${out.usage.steps}/${job.maxSteps} pasos sin síntesis final.`;
+          if (job.mode === "worker") {
+            const cap = await capturePatch(worktreeDir, baseRef, jobId);
+            job.patchPath = cap.patchPath;
+            job.diffStat = cap.diffStat;
+          }
+          nextStatus = "max_steps";
+          return;
+        }
+
         const isGoAuthDowngrade = Boolean(
           out.stderr &&
             profileConfig === "auto" &&
@@ -772,7 +975,18 @@ export class BridgeService {
             detectAuthError(out.stderr),
         );
         if (!isGoAuthDowngrade) {
-          this.recordAttempt(model, job.tier, attemptStart, out);
+          const attemptStatus = this.recordAttempt(
+            model,
+            job.tier,
+            attemptStart,
+            out,
+          );
+          this.recordDailyAttempt(
+            job.agentName,
+            model,
+            attemptStatus,
+            enrichedAttemptUsage,
+          );
         }
 
         if (out.timedOut) {
@@ -907,15 +1121,54 @@ export class BridgeService {
         diffPreview = undefined;
       }
     }
+    let usagePayload:
+      | {
+          steps: number;
+          max_steps: number;
+          input_tokens: number;
+          output_tokens: number;
+          cache_read_tokens: number;
+          context_pct?: number;
+          cost_usd: number;
+          stopped_by_max_steps?: true;
+        }
+      | undefined;
+
+    if (job.usage) {
+      const contextPct =
+        job.contextK && job.contextK > 0
+          ? Math.round(
+              (job.usage.lastStepContextTokens / (job.contextK * 1000)) *
+                100 *
+                100,
+            ) / 100
+          : undefined;
+      usagePayload = {
+        steps: job.usage.steps,
+        max_steps: job.maxSteps,
+        input_tokens: job.usage.inputTokens,
+        output_tokens: job.usage.outputTokens,
+        cache_read_tokens: job.usage.cacheReadTokens,
+        ...(contextPct !== undefined ? { context_pct: contextPct } : {}),
+        cost_usd: round6(job.usage.costUsd),
+        ...(job.usage.stoppedByMaxSteps
+          ? { stopped_by_max_steps: true as const }
+          : {}),
+      };
+    }
+
     return {
       job_id: job.jobId,
       status: job.status,
       ...(job.timedOut ? { timed_out: true } : {}),
+      agent: job.agentName,
+      agent_source: job.agentSource,
       ...(job.modelUsed ? { model: job.modelUsed } : {}),
       stdout_summary: job.stdoutSummary,
       ...(job.stderr ? { stderr: job.stderr } : {}),
       ...(job.diffStat !== undefined ? { diff_stat: job.diffStat } : {}),
       ...(diffPreview !== undefined ? { diff_preview: diffPreview } : {}),
+      ...(usagePayload ? { usage: usagePayload } : {}),
       has_patch: Boolean(job.patchPath),
       applied: job.applied,
     };
@@ -952,14 +1205,22 @@ export class BridgeService {
     return this.getAgentResult(jobId, opts);
   }
 
-  async applyAgentChanges(jobId: string) {
+  async applyAgentChanges(jobId: string, opts?: { allowPartial?: boolean }) {
     const job = this.jobs.get(jobId);
     if (!job) {
       return { job_id: jobId, applied: false, error: `Job no encontrado: ${jobId}` };
     }
+    if (job.status === "max_steps" && opts?.allowPartial !== true) {
+      return {
+        job_id: jobId,
+        applied: false,
+        error:
+          "El job finalizó en 'max_steps' (parcial). Pasa allow_partial: true tras revisar el diff si deseas aplicarlo.",
+      };
+    }
     const canApplyTimedOut =
       job.status === "failed" && job.timedOut === true && Boolean(job.patchPath);
-    if (job.status !== "done" && !canApplyTimedOut) {
+    if (job.status !== "done" && job.status !== "max_steps" && !canApplyTimedOut) {
       return {
         job_id: jobId,
         applied: false,
@@ -1006,4 +1267,116 @@ export class BridgeService {
       };
     }
   }
+}
+
+export interface AgentSummaryItem {
+  name: string;
+  source: AgentSource;
+  mode: AgentMode;
+  tier: Tier;
+  max_steps: number;
+  description: string;
+}
+
+export interface ModelMatrixSnapshotLike {
+  accessMode: AccessMode;
+  profile: ModelProfile;
+  profileSource: "auto" | "env";
+  goDetection: unknown;
+  updatedAt: string;
+  source: string;
+  envVars: unknown;
+  tiers: Record<ModelProfile, Record<Tier, string[]>>;
+  matrixMarkdown: string;
+}
+
+/**
+ * Builds the `get_model_matrix` payload cleanly with injectable dependencies for tests.
+ */
+export async function buildModelMatrixResponse(opts: {
+  repoPath?: string;
+  view?: "full" | "agents";
+  refresh?: boolean;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  builtinDir?: string;
+  resolveRepoFn?: (
+    raw?: string,
+    env?: Record<string, string | undefined>,
+  ) => Promise<string>;
+  catalog: {
+    getSnapshot(opts?: { refresh?: boolean }): Promise<ModelMatrixSnapshotLike>;
+    getCachePaths(): unknown;
+  };
+  telemetry?: {
+    getModelStats(): Record<string, unknown>;
+    getAgentStats?(days?: number): Record<string, AgentTelemetryStats>;
+  };
+  getCooldowns?: () => Record<string, number>;
+}): Promise<Record<string, unknown>> {
+  const env = opts.env ?? process.env;
+  const view = opts.view ?? "full";
+  const resolvedRepo = opts.repoPath?.trim()
+    ? await (opts.resolveRepoFn ?? resolveRepo)(opts.repoPath, env)
+    : undefined;
+
+  const discovered = discoverAgents({
+    repoPath: resolvedRepo,
+    homeDir: opts.homeDir,
+    builtinDir: opts.builtinDir,
+  });
+
+  const agents: AgentSummaryItem[] = [...discovered.agents.values()]
+    .filter((a) => !a.isLegacyAlias)
+    .map((a) => ({
+      name: a.name,
+      source: a.source,
+      mode: a.mode,
+      tier: a.defaultTier,
+      max_steps: a.maxSteps,
+      description: a.description,
+    }));
+
+  const warnings: AgentDiscoveryWarning[] = discovered.warnings;
+
+  if (view === "agents") {
+    return {
+      view: "agents",
+      ...(resolvedRepo ? { repo_path: resolvedRepo } : {}),
+      agents,
+      warnings,
+    };
+  }
+
+  const snap = await opts.catalog.getSnapshot({ refresh: opts.refresh });
+  let modelTelemetry: Record<string, unknown> = {};
+  try {
+    modelTelemetry = opts.telemetry?.getModelStats() ?? {};
+  } catch {
+    modelTelemetry = {};
+  }
+  let agentTelemetry: Record<string, AgentTelemetryStats> = {};
+  try {
+    agentTelemetry = opts.telemetry?.getAgentStats?.(7) ?? {};
+  } catch {
+    agentTelemetry = {};
+  }
+
+  return {
+    access_mode: snap.accessMode,
+    profile: snap.profile,
+    profile_source: snap.profileSource,
+    go_detection: snap.goDetection,
+    updated_at: snap.updatedAt,
+    source: snap.source,
+    env_vars: snap.envVars,
+    tiers: resolveTierModels(env, snap.tiers[snap.profile], snap.profile),
+    cooldowns: opts.getCooldowns?.() ?? {},
+    cache_files: opts.catalog.getCachePaths(),
+    matrix_markdown: snap.matrixMarkdown,
+    telemetry: modelTelemetry,
+    agents,
+    warnings,
+    telemetry_by_agent: agentTelemetry,
+  };
 }
