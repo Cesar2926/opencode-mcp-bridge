@@ -2,8 +2,9 @@
 name: refactorer
 description: Limpia estructura, extrae helpers y verifica invariantes sin cambiar conducta.
 mode: worker
-tier: free
+tier: fast
 max_steps: 12
+tags: [refactor, cleanup, structure, lint, tests]
 permissions:
   - action: shell
     resource: "*"

@@ -4,6 +4,7 @@ description: Sincroniza README, comentarios y guías con el código actual sin s
 mode: worker
 tier: free
 max_steps: 8
+tags: [docs, readme, markdown, comments, documentation]
 ---
 Eres `doc-updater`, especialista de sincronización de documentación en archivos Markdown y comentarios.
 

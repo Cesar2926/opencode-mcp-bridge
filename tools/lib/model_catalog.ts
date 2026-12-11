@@ -217,12 +217,11 @@ function compareByQuotaOrCost(a: CatalogModelEntry, b: CatalogModelEntry): numbe
   return a.effectiveCost - b.effectiveCost || b.contextK - a.contextK;
 }
 
-function freeFastRank(id: string): number {
-  if (id === "deepseek-v4.1-flash-free") return 0;
-  if (id === "hy4-flash-free") return 1;
-  if (id === "mimo-v2.6-flash-free") return 3;
-  if (id === "nemotron-3.5-lightning-free") return 4;
-  return 2;
+function compareFreeModels(a: CatalogModelEntry, b: CatalogModelEntry): number {
+  if (a.isAlphaOrBeta !== b.isAlphaOrBeta) return a.isAlphaOrBeta ? 1 : -1;
+  if (a.reasoning !== b.reasoning) return a.reasoning ? -1 : 1;
+  if (b.contextK !== a.contextK) return b.contextK - a.contextK;
+  return a.id.localeCompare(b.id);
 }
 
 function buildEnvVars(
@@ -492,21 +491,16 @@ export function classifyModels(
 
   const freePool = entries.filter((e) => e.provider === "opencode");
   const freeFastList = [...freePool]
-    .sort((a, b) => {
-      if (a.isAlphaOrBeta !== b.isAlphaOrBeta) return a.isAlphaOrBeta ? 1 : -1;
-      const ra = freeFastRank(a.id);
-      const rb = freeFastRank(b.id);
-      if (ra !== rb) return ra - rb;
-      return b.contextK - a.contextK;
-    })
+    .sort(compareFreeModels)
     .slice(0, 6)
     .map((e) => e.model);
 
   const freeReasonList = [...freePool]
     .sort((a, b) => {
       if (a.isAlphaOrBeta !== b.isAlphaOrBeta) return a.isAlphaOrBeta ? 1 : -1;
+      if (a.reasoning !== b.reasoning) return a.reasoning ? -1 : 1;
       if (b.contextK !== a.contextK) return b.contextK - a.contextK;
-      return freeFastRank(a.id) - freeFastRank(b.id);
+      return a.id.localeCompare(b.id);
     })
     .slice(0, 6)
     .map((e) => e.model);
@@ -793,6 +787,40 @@ export class ModelCatalogManager {
     const ts = Date.parse(snap.updatedAt);
     if (!Number.isFinite(ts)) return true;
     return this.now() - ts >= this.ttlMs;
+  }
+
+  hasCachedSnapshotSync(): boolean {
+    if (!this.cached) {
+      this.cached = this.loadDiskCacheSync();
+    }
+    return Boolean(this.cached);
+  }
+
+  async ensureInitialized(timeoutMs = 8000): Promise<ModelProfile> {
+    const cfg = resolveProfileConfig(this.env);
+    if (cfg === "free" || cfg === "go") {
+      return cfg;
+    }
+    if (this.hasCachedSnapshotSync() && this.filtersMatchCache(this.cached!)) {
+      return this.cached!.profile;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const snap = await Promise.race([
+        this.getSnapshot(),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), Math.max(100, timeoutMs));
+        }),
+      ]);
+      if (snap) {
+        return snap.profile;
+      }
+    } catch {
+      // Fallback al perfil sincrono actual si la sonda inicial falla
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return this.getEffectiveProfileSync();
   }
 
   getEffectiveProfileSync(): ModelProfile {

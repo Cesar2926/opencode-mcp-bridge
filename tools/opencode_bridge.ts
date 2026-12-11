@@ -28,7 +28,7 @@ const service = new BridgeService(createDefaultExecutor(), {
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",
-  version: "0.2.0",
+  version: "0.3.0",
 });
 
 function ok(data: unknown) {
@@ -49,7 +49,7 @@ server.registerTool(
   "spawn_opencode_agent",
   {
     description:
-      "Lanza un subagente OpenCode especializado (`agent`) o por modo en un git worktree aislado con presupuesto `max_steps` (1..30) y filtros opcionales (`require_zdr`, `exclude_family`); retorna `job_id` inmediatamente.",
+      "Lanza un subagente OpenCode (`agent` explícito, `'auto'` priorizando Proyecto>Global>Built-in, o por modo) en un git worktree aislado con enrutamiento inteligente, watchdog por actividad y soporte opcional de continuación (`resume_from_job_id`).",
     inputSchema: {
       task: z.string().min(1),
       agent: z.string().trim().min(1).optional(),
@@ -62,6 +62,7 @@ server.registerTool(
       use_memory: z.boolean().optional(),
       require_zdr: z.boolean().optional(),
       exclude_family: z.string().optional(),
+      resume_from_job_id: z.string().trim().min(1).optional(),
     },
   },
   async (args) => {
@@ -77,7 +78,7 @@ server.registerTool(
   "get_agent_result",
   {
     description:
-      "Consulta el estado (`running`, `done`, `max_steps`, `failed`, `rate_limited`), especialista (`agent`), bloque `usage` compacto, salida resumida (<=4000 chars) y diff --stat; admite long-poll `wait_sec` (0..60) e `include_diff`.",
+      "Consulta el estado (`running`, `done`, `max_steps`, `failed`, `rate_limited`), `stop_reason`, `progress` en vivo mientras corre, `routing`, especialista (`agent`), bloque `usage` compacto, salida resumida (<=4000 chars), `can_resume` y diff --stat; admite long-poll `wait_sec` (0..60) e `include_diff`.",
     inputSchema: {
       job_id: z.string().min(1),
       wait_sec: z.number().int().min(0).max(60).optional(),
@@ -101,7 +102,7 @@ server.registerTool(
   "apply_agent_changes",
   {
     description:
-      "Valida con git apply --check y aplica sobre el repositorio destino el parche de un job worker (`done`, o `max_steps` únicamente con `allow_partial: true`).",
+      "Valida con git apply --check y aplica sobre el repositorio destino el parche de un job worker (`done`, o cualquier parche parcial como `max_steps`/`idle_stall`/`loop_detected`/`hard_timeout` únicamente con `allow_partial: true`).",
     inputSchema: {
       job_id: z.string().min(1),
       allow_partial: z.boolean().optional(),

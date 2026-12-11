@@ -1162,15 +1162,15 @@ describe("BridgeService & WorktreeManager", () => {
     expect(out.stdout).toBe(task);
   });
 
-  test("19. OPENCODE_BRIDGE_MAX_TIMEOUT_SEC amplía timeout_sec, rechaza valores fuera de rango y usa 180 por defecto", async () => {
-    expect(resolveMaxTimeoutSec({})).toBe(180);
-    expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" })).toBe(300);
+  test("19. OPENCODE_BRIDGE_MAX_TIMEOUT_SEC amplía timeout_sec, rechaza valores fuera de rango y usa 600 por defecto", async () => {
+    expect(resolveMaxTimeoutSec({})).toBe(600);
+    expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "900" })).toBe(900);
     expect(resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "  240  " })).toBe(240);
     expect(() =>
       resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "abc" }),
     ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
     expect(() =>
-      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "601" }),
+      resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "1801" }),
     ).toThrow(/OPENCODE_BRIDGE_MAX_TIMEOUT_SEC/);
     expect(() =>
       resolveMaxTimeoutSec({ OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "5" }),
@@ -1181,32 +1181,32 @@ describe("BridgeService & WorktreeManager", () => {
 
     const repo = await createTempRepo();
 
-    // Con max 300, timeout_sec: 240 es válido y el job corre
+    // Con max 900, timeout_sec: 800 es válido y el job corre
     const svcWide = new BridgeService(new MockExecutor(() => ({ stdout: "ok" })), {
-      env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" },
+      env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "900" },
     });
     const jWide = await svcWide.spawnAgent({
       task: "timeout ampliado",
       tier: "free",
       mode: "readonly",
       repo_path: repo,
-      timeout_sec: 240,
+      timeout_sec: 800,
     });
     const rWide = await waitDone(svcWide, jWide.job_id);
     expect(rWide.status).toBe("done");
 
-    // Rechaza timeout_sec > 300
+    // Rechaza timeout_sec > 900
     await expect(
       svcWide.spawnAgent({
         task: "demasiado largo",
         tier: "free",
         mode: "readonly",
         repo_path: repo,
-        timeout_sec: 301,
+        timeout_sec: 901,
       }),
-    ).rejects.toThrow(/entre 10 y 300/);
+    ).rejects.toThrow(/entre 10 y 900/);
 
-    // Sin la variable, el maximo sigue siendo 180
+    // Sin la variable, el maximo es 600
     const svcDefault = new BridgeService(
       new MockExecutor(() => ({ stdout: "ok" })),
       { env: {} },
@@ -1217,11 +1217,11 @@ describe("BridgeService & WorktreeManager", () => {
         tier: "free",
         mode: "readonly",
         repo_path: repo,
-        timeout_sec: 181,
+        timeout_sec: 601,
       }),
-    ).rejects.toThrow(/entre 10 y 180/);
+    ).rejects.toThrow(/entre 10 y 600/);
 
-    // Con max < 120 (ej. 60), omitir timeout_sec acota el default a 60s
+    // Con max < 600 (ej. 60), omitir timeout_sec acota el default a 60s
     const execCap = new MockExecutor(() => ({ stdout: "ok" }));
     const svcCap = new BridgeService(execCap, {
       env: { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "60" },
@@ -2098,7 +2098,9 @@ describe("BridgeService & WorktreeManager", () => {
     });
     const res = await waitDone(svc, job.job_id);
     expect(res.status).toBe("failed");
+    expect(res.stop_reason).toBe("hard_timeout");
     expect(res.timed_out).toBe(true);
+    expect(res.can_resume).toBe(true);
     expect(res.stdout_summary).toContain("edite parcial.txt");
     expect(res.has_patch).toBe(true);
     expect(res.diff_stat).toContain("parcial.txt");
@@ -2106,7 +2108,11 @@ describe("BridgeService & WorktreeManager", () => {
     const withDiff = svc.getAgentResult(job.job_id, { includeDiff: true });
     expect(withDiff.diff_preview).toContain("avance 1");
 
-    const applied = await svc.applyAgentChanges(job.job_id);
+    const rejected = await svc.applyAgentChanges(job.job_id);
+    expect(rejected.applied).toBe(false);
+    expect(rejected.error).toContain("allow_partial: true");
+
+    const applied = await svc.applyAgentChanges(job.job_id, { allowPartial: true });
     expect(applied.applied).toBe(true);
     expect(await Bun.file(path.join(repo, "parcial.txt")).text()).toBe("avance 1\n");
     expect(await exists(path.join(os.tmpdir(), `opencode-wt-${job.job_id}`))).toBe(false);
@@ -2701,5 +2707,539 @@ describe("BridgeService & WorktreeManager", () => {
     expect(runOut.usage?.steps).toBe(2);
     expect(runOut.usage?.inputTokens).toBe(50);
     expect(await exists(expectedCfgPath)).toBe(false);
+  });
+
+  test("33. Watchdog multi-señal: TTFT corto, sesión viva > idleTimeout no muere, idle_stall y toolIdleTimeout", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-wd-"));
+    tempDirs.push(dir);
+
+    // 1. Proceso silencioso corta rápido por ttftTimeoutMs (120ms) sin esperar timeoutMs (5000ms)
+    const silentScript = path.join(dir, "silent.ts");
+    await Bun.write(silentScript, "await Bun.sleep(5000);");
+    const execSilent = new CliSessionExecutor([process.execPath, silentScript]);
+    const t0 = Date.now();
+    const ttftOut = await execSilent.run({
+      worktreeDir: dir,
+      repoPath: dir,
+      task: "silencioso",
+      model: "m-1",
+      mode: "readonly",
+      timeoutMs: 5000,
+      ttftTimeoutMs: 120,
+      idleTimeoutMs: 500,
+      toolIdleTimeoutMs: 1000,
+    });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(ttftOut.timedOut).toBe(true);
+    expect(ttftOut.stopReason).toBe("ttft_timeout");
+
+    // 2. Proceso activo que emite eventos periódicos sobrevive más allá de idleTimeoutMs (150ms)
+    const activeScript = path.join(dir, "active.ts");
+    await Bun.write(
+      activeScript,
+      [
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: "parte 1 " } }));',
+        "await Bun.sleep(80);",
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: "parte 2 " } }));',
+        "await Bun.sleep(80);",
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: "fin" } }));',
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "stop", tokens: { input: 10, output: 5 } } }));',
+      ].join("\n"),
+    );
+    const execActive = new CliSessionExecutor([process.execPath, activeScript]);
+    const progressEvents: number[] = [];
+    const activeOut = await execActive.run({
+      worktreeDir: dir,
+      repoPath: dir,
+      task: "activo",
+      model: "m-1",
+      mode: "readonly",
+      timeoutMs: 5000,
+      ttftTimeoutMs: 250,
+      idleTimeoutMs: 140,
+      toolIdleTimeoutMs: 300,
+      onProgress: (ev) => progressEvents.push(ev.steps),
+    });
+    expect(activeOut.timedOut).toBeFalsy();
+    expect(activeOut.stopReason).toBe("completed");
+    expect(activeOut.stdout).toBe("parte 1 parte 2 fin");
+    expect(progressEvents.length).toBeGreaterThan(0);
+
+    // 3. Proceso que emite progreso y luego se congela corta por idle_stall conservando stdout
+    const stallScript = path.join(dir, "stall.ts");
+    await Bun.write(
+      stallScript,
+      [
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: "antes del cuelgue" } }));',
+        "await Bun.sleep(5000);",
+      ].join("\n"),
+    );
+    const execStall = new CliSessionExecutor([process.execPath, stallScript]);
+    const stallOut = await execStall.run({
+      worktreeDir: dir,
+      repoPath: dir,
+      task: "cuelgue",
+      model: "m-1",
+      mode: "readonly",
+      timeoutMs: 5000,
+      ttftTimeoutMs: 300,
+      idleTimeoutMs: 140,
+      toolIdleTimeoutMs: 300,
+    });
+    expect(stallOut.timedOut).toBe(true);
+    expect(stallOut.stopReason).toBe("idle_stall");
+    expect(stallOut.stdout).toBe("antes del cuelgue");
+
+    // 4. En fase de herramienta (reason: "tool-calls"), usa toolIdleTimeoutMs extendido (350ms > 100ms idle)
+    const toolScript = path.join(dir, "tool_phase.ts");
+    await Bun.write(
+      toolScript,
+      [
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "tool-calls", tokens: { input: 10, output: 5 } } }));',
+        "await Bun.sleep(180);",
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m2", text: "tool lista" } }));',
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "stop", tokens: { input: 10, output: 5 } } }));',
+      ].join("\n"),
+    );
+    const execTool = new CliSessionExecutor([process.execPath, toolScript]);
+    const toolOut = await execTool.run({
+      worktreeDir: dir,
+      repoPath: dir,
+      task: "shell larga",
+      model: "m-1",
+      mode: "worker",
+      timeoutMs: 5000,
+      ttftTimeoutMs: 300,
+      idleTimeoutMs: 100,
+      toolIdleTimeoutMs: 450,
+    });
+    expect(toolOut.stopReason).toBe("completed");
+    expect(toolOut.stdout).toBe("tool lista");
+  });
+
+  test("34. Detector de bucles en createNdjsonAccumulator y CliSessionExecutor", async () => {
+    // 1. Mismo callID en running -> completed NO cuenta como repetición; 3 llamadas distintas idénticas SÍ
+    const acc = createNdjsonAccumulator(15, 3);
+    expect(
+      acc.feedLine(
+        JSON.stringify({
+          type: "tool_use",
+          part: { callID: "c1", tool: "grep", state: { status: "running", input: { pattern: "foo" } } },
+        }),
+      ).hitLoop,
+    ).toBe(false);
+    expect(
+      acc.feedLine(
+        JSON.stringify({
+          type: "tool_use",
+          part: { callID: "c1", tool: "grep", state: { status: "completed", input: { pattern: "foo" } } },
+        }),
+      ).hitLoop,
+    ).toBe(false);
+    expect(
+      acc.feedLine(
+        JSON.stringify({
+          type: "tool_use",
+          part: { callID: "c2", tool: "grep", state: { status: "completed", input: { pattern: "foo" } } },
+        }),
+      ).hitLoop,
+    ).toBe(false);
+    const third = acc.feedLine(
+      JSON.stringify({
+        type: "tool_use",
+        part: { callID: "c3", tool: "grep", state: { status: "completed", input: { pattern: "foo" } } },
+      }),
+    );
+    expect(third.hitLoop).toBe(true);
+    expect(third.loopDetail).toContain("grep");
+
+    // 2. 3 truncamientos consecutivos por reason="length" en streaming detienen el subproceso
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-loop-"));
+    tempDirs.push(dir);
+    const loopScript = path.join(dir, "loop_len.ts");
+    await Bun.write(
+      loopScript,
+      [
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "length" } }));',
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "length" } }));',
+        'console.log(JSON.stringify({ type: "step_finish", part: { reason: "length" } }));',
+        "await Bun.sleep(5000);",
+      ].join("\n"),
+    );
+    const execLoop = new CliSessionExecutor([process.execPath, loopScript]);
+    const loopOut = await execLoop.run({
+      worktreeDir: dir,
+      repoPath: dir,
+      task: "bucle",
+      model: "m-1",
+      mode: "readonly",
+      timeoutMs: 5000,
+      loopThreshold: 3,
+    });
+    expect(loopOut.stopReason).toBe("loop_detected");
+    expect(loopOut.stderr).toContain("length");
+  });
+
+  test("35. Escalado automático free -> fast -> reasoning con auto-handoff preservando worktree y TTFT fallback", async () => {
+    const repo = await createTempRepo();
+    const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-35-"));
+    tempDirs.push(emptyHome);
+
+    const goCatalog = {
+      getEffectiveProfileSync: () => "go" as const,
+      getCachedTiersSync: () => ({
+        free: ["opencode/free-1"],
+        fast: ["opencode-go/fast-1"],
+        reasoning: ["opencode-go/reason-1"],
+      }),
+      maybeRefreshInBackground: () => {},
+      hasCachedSnapshotSync: () => true,
+      ensureInitialized: async () => "go" as const,
+      getModelEntriesSync: () => [
+        { model: "opencode/free-1", contextK: 200 },
+        { model: "opencode-go/fast-1", contextK: 1000 },
+        { model: "opencode-go/reason-1", contextK: 1000 },
+      ],
+    };
+
+    const exec = new MockExecutor(async (input) => {
+      if (input.model === "opencode/free-1") {
+        // Escribe parte1.txt y cae en idle_stall tras 2 pasos -> debe preservar worktree y hacer handoff a fast
+        await Bun.write(path.join(input.worktreeDir, "parte1.txt"), "hecho por free\n");
+        return {
+          stdout: "creado parte1.txt, falta parte2.txt",
+          timedOut: true,
+          stopReason: "idle_stall",
+          stderr: "Inactividad detectada",
+          usage: {
+            steps: 2,
+            inputTokens: 100,
+            outputTokens: 30,
+            cacheReadTokens: 0,
+            lastStepContextTokens: 100,
+            costUsd: 0,
+            stoppedByMaxSteps: false,
+          },
+        };
+      }
+      if (input.model === "opencode-go/fast-1") {
+        // Verifica que recibió handoff y que parte1.txt sigue intacto; luego simula loop para escalar a reasoning
+        expect(input.task).toContain("Handoff automático");
+        expect(await exists(path.join(input.worktreeDir, "parte1.txt"))).toBe(true);
+        return {
+          stdout: "intentando parte2",
+          stopReason: "loop_detected",
+          loopDetail: "tool repetida 3x (edit)",
+          stderr: "Bucle repetitivo detectado",
+          usage: {
+            steps: 1,
+            inputTokens: 120,
+            outputTokens: 20,
+            cacheReadTokens: 0,
+            lastStepContextTokens: 120,
+            costUsd: 0.001,
+            stoppedByMaxSteps: false,
+          },
+        };
+      }
+      // reasoning completa parte2.txt preservando parte1.txt
+      expect(input.task).toContain("Handoff automático");
+      expect(await exists(path.join(input.worktreeDir, "parte1.txt"))).toBe(true);
+      await Bun.write(path.join(input.worktreeDir, "parte2.txt"), "hecho por reasoning\n");
+      return {
+        stdout: "completado",
+        stopReason: "completed",
+        usage: {
+          steps: 2,
+          inputTokens: 150,
+          outputTokens: 40,
+          cacheReadTokens: 0,
+          lastStepContextTokens: 150,
+          costUsd: 0.005,
+          stoppedByMaxSteps: false,
+        },
+      };
+    });
+
+    const svc = new BridgeService(exec, {
+      env: {},
+      catalog: goCatalog,
+      homeDir: emptyHome,
+    });
+
+    const job = await svc.spawnAgent({
+      agent: "doc-updater",
+      tier: "free",
+      task: "actualiza docs",
+      repo_path: repo,
+    });
+    const res = await waitDone(svc, job.job_id);
+    expect(res.status).toBe("done");
+    expect(res.stop_reason).toBe("completed");
+    expect(res.model).toBe("opencode-go/reason-1");
+    expect(res.routing?.attempts.length).toBe(3);
+    expect(res.routing?.attempts[0]?.handoff).toBe(true);
+    expect(res.routing?.attempts[1]?.handoff).toBe(true);
+
+    const applied = await svc.applyAgentChanges(job.job_id);
+    expect(applied.applied).toBe(true);
+    expect(await Bun.file(path.join(repo, "parte1.txt")).text()).toBe("hecho por free\n");
+    expect(await Bun.file(path.join(repo, "parte2.txt")).text()).toBe("hecho por reasoning\n");
+
+    // TTFT timeout en paso 0 hace fallback limpio al siguiente modelo
+    const ttftExec = new MockExecutor((input) => {
+      if (input.model === "m-hang") {
+        return {
+          stdout: "",
+          timedOut: true,
+          stopReason: "ttft_timeout",
+          stderr: "Timeout de arranque (TTFT)",
+        };
+      }
+      return { stdout: "ok rapido", stopReason: "completed" };
+    });
+    const ttftSvc = new BridgeService(ttftExec, {
+      env: { OPENCODE_BRIDGE_FAST_MODELS: "m-hang,m-ok" },
+      homeDir: emptyHome,
+    });
+    const jTtft = await ttftSvc.spawnAgent({
+      agent: "scout",
+      tier: "fast",
+      task: "busca símbolo",
+      repo_path: repo,
+    });
+    const rTtft = await waitDone(ttftSvc, jTtft.job_id);
+    expect(rTtft.status).toBe("done");
+    expect(rTtft.model).toBe("m-ok");
+  });
+
+  test("36. Continuación externa resume_from_job_id (sin aplicar y ya aplicado parcialmente)", async () => {
+    const repo = await createTempRepo();
+    const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-36-"));
+    tempDirs.push(emptyHome);
+
+    let phase = 1;
+    const svc = new BridgeService(
+      new MockExecutor(async (input) => {
+        if (phase === 1) {
+          await Bun.write(path.join(input.worktreeDir, "a.txt"), "paso 1\n");
+          return {
+            stdout: "avancé parte 1",
+            usage: {
+              steps: 2,
+              maxSteps: 2,
+              inputTokens: 50,
+              outputTokens: 10,
+              cacheReadTokens: 0,
+              lastStepContextTokens: 50,
+              costUsd: 0,
+              stoppedByMaxSteps: true,
+            },
+          };
+        }
+        // En reanudación sin aplicar, a.txt ya debe traer "paso 1"
+        const currentA = await Bun.file(path.join(input.worktreeDir, "a.txt")).text();
+        expect(currentA).toBe("paso 1\n");
+        expect(input.task).toContain("Continuación de sesión previa");
+        await Bun.write(path.join(input.worktreeDir, "b.txt"), "paso 2\n");
+        return { stdout: "completado en resume", stopReason: "completed" };
+      }),
+      { env: {}, homeDir: emptyHome },
+    );
+
+    const j1 = await svc.spawnAgent({
+      agent: "implementer",
+      max_steps: 2,
+      task: "implementa parte 1 y 2",
+      repo_path: repo,
+    });
+    const r1 = await waitDone(svc, j1.job_id);
+    expect(r1.status).toBe("max_steps");
+    expect(r1.can_resume).toBe(true);
+    expect(r1.has_patch).toBe(true);
+
+    phase = 2;
+    const j2 = await svc.spawnAgent({
+      resume_from_job_id: j1.job_id,
+      task: "termina parte 2",
+    });
+    expect(j2.agent).toBe("implementer");
+    expect(j2.resumed_from_job_id).toBe(j1.job_id);
+    const r2 = await waitDone(svc, j2.job_id);
+    expect(r2.status).toBe("done");
+    expect(r2.diff_stat).toContain("a.txt");
+    expect(r2.diff_stat).toContain("b.txt");
+
+    const applied2 = await svc.applyAgentChanges(j2.job_id);
+    expect(applied2.applied).toBe(true);
+    expect(await Bun.file(path.join(repo, "a.txt")).text()).toBe("paso 1\n");
+    expect(await Bun.file(path.join(repo, "b.txt")).text()).toBe("paso 2\n");
+
+    // Caso 2: si j3 se aplicó manualmente con allowPartial: true, j4 reanuda sobre el repo sin reaplicar parche
+    phase = 1;
+    const svcApplied = new BridgeService(
+      new MockExecutor(async (input) => {
+        if (phase === 1) {
+          await Bun.write(path.join(input.worktreeDir, "c.txt"), "parcial c\n");
+          return {
+            stdout: "parcial c",
+            usage: {
+              steps: 1,
+              maxSteps: 1,
+              inputTokens: 20,
+              outputTokens: 5,
+              cacheReadTokens: 0,
+              lastStepContextTokens: 20,
+              costUsd: 0,
+              stoppedByMaxSteps: true,
+            },
+          };
+        }
+        expect(await Bun.file(path.join(input.worktreeDir, "c.txt")).text()).toBe("parcial c\n");
+        await Bun.write(path.join(input.worktreeDir, "d.txt"), "final d\n");
+        return { stdout: "ok d", stopReason: "completed" };
+      }),
+      { env: {}, homeDir: emptyHome },
+    );
+
+    const j3 = await svcApplied.spawnAgent({
+      agent: "implementer",
+      max_steps: 1,
+      task: "crea c y d",
+      repo_path: repo,
+    });
+    await waitDone(svcApplied, j3.job_id);
+    const ap3 = await svcApplied.applyAgentChanges(j3.job_id, { allowPartial: true });
+    expect(ap3.applied).toBe(true);
+
+    phase = 2;
+    const j4 = await svcApplied.spawnAgent({
+      resume_from_job_id: j3.job_id,
+      task: "completa d",
+      repo_path: repo,
+    });
+    const r4 = await waitDone(svcApplied, j4.job_id);
+    expect(r4.status).toBe("done");
+    const ap4 = await svcApplied.applyAgentChanges(j4.job_id);
+    expect(ap4.applied).toBe(true);
+    expect(await Bun.file(path.join(repo, "d.txt")).text()).toBe("final d\n");
+  });
+
+  test("37. Progreso en vivo, agent='auto' priorizando agentes personalizados, orden en matrix y ensureInitialized cold-start", async () => {
+    const repo = await createTempRepo();
+    const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-37-"));
+    tempDirs.push(emptyHome);
+
+    // Crear agente personalizado de proyecto
+    const projAgentsDir = path.join(repo, ".opencode", "agents");
+    await fs.mkdir(projAgentsDir, { recursive: true });
+    await Bun.write(
+      path.join(projAgentsDir, "sql-auditor.md"),
+      [
+        "---",
+        "name: sql-auditor",
+        "description: Audita consultas SQL y migraciones Postgres",
+        "mode: readonly",
+        "tags: [sql, postgres, migrations]",
+        "preferred_models: [opencode-go/glm-5.3-flash]",
+        "---",
+        "Revisa consultas SQL en solo lectura.",
+      ].join("\n"),
+    );
+
+    // 1. buildModelMatrixResponse(view="agents") ordena project -> global -> builtin e incluye metadatos custom
+    const matrixRes = await buildModelMatrixResponse({
+      repoPath: repo,
+      view: "agents",
+      homeDir: emptyHome,
+      catalog: {
+        getSnapshot: async () => {
+          throw new Error("no debe llamarse en view=agents");
+        },
+        getCachePaths: () => ({}),
+      },
+    });
+    const listedAgents = matrixRes.agents as Array<{
+      name: string;
+      source: string;
+      tags?: string[];
+      preferred_models?: string[];
+    }>;
+    expect(listedAgents[0]?.name).toBe("sql-auditor");
+    expect(listedAgents[0]?.source).toBe("project");
+    expect(listedAgents[0]?.tags).toEqual(["sql", "postgres", "migrations"]);
+    expect(listedAgents[0]?.preferred_models).toEqual(["opencode-go/glm-5.3-flash"]);
+
+    // 2. agent="auto" elige sql-auditor (project), espera ensureInitialized() en cold-start y reporta progreso en vivo
+    let initialized = false;
+    const coldCatalog = {
+      hasCachedSnapshotSync: () => initialized,
+      ensureInitialized: async () => {
+        await Bun.sleep(25);
+        initialized = true;
+        return "go" as const;
+      },
+      getEffectiveProfileSync: () => (initialized ? ("go" as const) : ("free" as const)),
+      getCachedTiersSync: (p: "free" | "go") =>
+        p === "go"
+          ? {
+              free: ["opencode/hy4-flash-free"],
+              fast: ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash"],
+              reasoning: ["opencode-go/glm-5.4"],
+            }
+          : undefined,
+      maybeRefreshInBackground: () => {},
+      getModelEntriesSync: () => [
+        { model: "opencode-go/deepseek-v4.1-flash", contextK: 1000, isAlphaOrBeta: false },
+        { model: "opencode-go/glm-5.3-flash", contextK: 1000, isAlphaOrBeta: false },
+      ],
+    };
+
+    let releaseExec: (() => void) | undefined;
+    const execWait = new MockExecutor(async (input) => {
+      input.onProgress?.({
+        steps: 1,
+        lastEventType: "tool_use",
+        lastEventAt: Date.now(),
+        inToolPhase: true,
+        activeTool: "grep",
+      });
+      await new Promise<void>((resolve) => {
+        releaseExec = resolve;
+      });
+      return { stdout: "SQL audit OK", stopReason: "completed" };
+    });
+
+    const svc = new BridgeService(execWait, {
+      env: {},
+      catalog: coldCatalog,
+      homeDir: emptyHome,
+    });
+
+    const spawned = await svc.spawnAgent({
+      agent: "auto",
+      task: "Audita las migraciones SQL de Postgres",
+      repo_path: repo,
+    });
+    expect(spawned.agent).toBe("sql-auditor");
+    expect(spawned.agent_source).toBe("project");
+
+    // Esperar hasta que onProgress se haya emitido mientras corre
+    const deadline = Date.now() + 3000;
+    while (!releaseExec && Date.now() < deadline) {
+      await Bun.sleep(10);
+    }
+    const live = svc.getAgentResult(spawned.job_id);
+    expect(live.status).toBe("running");
+    expect(live.progress?.steps).toBe(1);
+    expect(live.progress?.active_tool).toBe("grep");
+    expect(live.routing?.effective_tier).toBe("fast");
+    expect(live.routing?.agent_selection.strategy).toBe("auto");
+
+    releaseExec?.();
+    const doneRes = await waitDone(svc, spawned.job_id);
+    expect(doneRes.status).toBe("done");
+    // preferred_models del agente custom sql-auditor priorizó opencode-go/glm-5.3-flash
+    expect(doneRes.model).toBe("opencode-go/glm-5.3-flash");
   });
 });

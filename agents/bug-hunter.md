@@ -4,6 +4,7 @@ description: Diagnostica causas raíz desde errores, stacktraces e historial git
 mode: readonly
 tier: reasoning
 max_steps: 10
+tags: [debug, bug, error, stacktrace, root-cause, diagnose]
 permissions:
   - action: shell
     resource: "git diff*"

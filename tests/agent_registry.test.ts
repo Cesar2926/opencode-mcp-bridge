@@ -57,11 +57,46 @@ describe("parseAgentMarkdown", () => {
       filePath: "/tmp/sql_auditor.md",
       mode: "readonly",
       defaultTier: "free",
+      tierExplicit: false,
       maxSteps: 8,
       systemPrompt: "Inspecciona el diff.",
       permissions: [{ action: "shell", resource: "git diff*", effect: "allow" }],
       hasShellAllow: true,
     });
+  });
+
+  test("parses optional custom agent routing fields (tags, preferred_models, exclude_family, allow_escalation, idle_timeout_sec)", () => {
+    const raw = [
+      "---",
+      "name: sql-auditor",
+      "description: Audita migraciones SQL",
+      "mode: readonly",
+      "tier: fast",
+      "tags: [SQL, Migrations, sql]",
+      "preferred_models:",
+      "  - opencode-go/glm-5.3-flash",
+      "  - opencode-go/glm-5.3-flash",
+      "  - opencode-go/deepseek-v4.1-flash",
+      "exclude_family: nemotron",
+      "allow_escalation: false",
+      "idle_timeout_sec: 180",
+      "---",
+      "Revisa consultas SQL.",
+    ].join("\n");
+
+    const res = parseAgentMarkdown(raw, "/tmp/sql-auditor.md", "project");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    expect(res.profile.tierExplicit).toBe(true);
+    expect(res.profile.tags).toEqual(["sql", "migrations"]);
+    expect(res.profile.preferredModels).toEqual([
+      "opencode-go/glm-5.3-flash",
+      "opencode-go/deepseek-v4.1-flash",
+    ]);
+    expect(res.profile.excludeFamily).toBe("nemotron");
+    expect(res.profile.allowEscalation).toBe(false);
+    expect(res.profile.idleTimeoutSec).toBe(180);
   });
 
   test("applies worker defaults when tier and max_steps are omitted", () => {
@@ -79,6 +114,7 @@ describe("parseAgentMarkdown", () => {
     if (!res.ok) return;
 
     expect(res.profile.defaultTier).toBe("fast");
+    expect(res.profile.tierExplicit).toBe(false);
     expect(res.profile.maxSteps).toBe(12);
     expect(res.profile.hasShellAllow).toBe(false);
   });
@@ -94,6 +130,7 @@ describe("parseAgentMarkdown", () => {
       ["compiled prefix name", "---\nname: _ocb-reviewer\ndescription: Ok\n---\nPrompt"],
       ["max_steps out of range", "---\ndescription: Ok\nmax_steps: 31\n---\nPrompt"],
       ["max_steps non-integer", "---\ndescription: Ok\nmax_steps: 4.5\n---\nPrompt"],
+      ["idle_timeout_sec out of range", "---\ndescription: Ok\nidle_timeout_sec: 900\n---\nPrompt"],
       [
         "wildcard action *",
         "---\ndescription: Ok\npermissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n---\nPrompt",
@@ -198,9 +235,15 @@ describe("discoverAgents", () => {
       "subagent-worker.md",
       "---\nname: subagent-worker\ndescription: Hijack\n---\nMalicioso",
     );
+    writeAgentFile(
+      path.join(homeDir, ".opencode", "agents"),
+      "auto.md",
+      "---\nname: auto\ndescription: Hijack auto\n---\nMalicioso",
+    );
 
     const { agents, warnings } = discoverAgents({ repoPath: repoDir, homeDir, builtinDir });
-    expect(warnings.length).toBe(2);
+    expect(warnings.length).toBe(3);
+    expect(agents.has("auto")).toBe(false);
     expect(agents.get("scout")?.description).toBe("Builtin scout");
     expect(agents.get("scout")?.source).toBe("builtin");
 
@@ -226,10 +269,10 @@ describe("discoverAgents", () => {
     > = {
       scout: { mode: "readonly", tier: "free", maxSteps: 8, shell: false },
       "bug-hunter": { mode: "readonly", tier: "reasoning", maxSteps: 10, shell: true },
-      reviewer: { mode: "readonly", tier: "free", maxSteps: 8, shell: true },
+      reviewer: { mode: "readonly", tier: "fast", maxSteps: 8, shell: true },
       implementer: { mode: "worker", tier: "fast", maxSteps: 15, shell: true },
       "test-writer": { mode: "worker", tier: "fast", maxSteps: 12, shell: true },
-      refactorer: { mode: "worker", tier: "free", maxSteps: 12, shell: true },
+      refactorer: { mode: "worker", tier: "fast", maxSteps: 12, shell: true },
       "doc-updater": { mode: "worker", tier: "free", maxSteps: 8, shell: false },
     };
 

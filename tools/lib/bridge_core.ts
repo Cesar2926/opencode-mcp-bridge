@@ -9,11 +9,27 @@ import {
   type AgentDiscoveryWarning,
   type AgentSource,
   type OpencodeEffectiveConfig,
+  type ResolvedAgentProfile,
 } from "./agent_registry.ts";
+import {
+  FreePressureTracker,
+  ProgressiveCircuitBreaker,
+  resolveFreeBurstLimit,
+  resolveFreeBurstWindowMs,
+  resolveRoutingPlan,
+  scoreCandidateModels,
+  selectAgentForTask,
+  type AgentSelectionMeta,
+  type RoutingAttemptSummary,
+  type RoutingPlan,
+  type StopReason,
+} from "./model_router.ts";
 import type {
   AgentDailyRunStatus,
   AgentDailyStatsInput,
+  AgentModelPerformance,
   AgentTelemetryStats,
+  ModelTelemetryStats,
   TelemetryRunStatus,
 } from "./telemetry_store.ts";
 
@@ -26,6 +42,8 @@ export type JobStatus =
   | "failed"
   | "rate_limited";
 
+export type { StopReason };
+
 export interface SessionUsage {
   steps: number;
   maxSteps?: number;
@@ -37,6 +55,14 @@ export interface SessionUsage {
   stoppedByMaxSteps: boolean;
 }
 
+export interface SessionProgressEvent {
+  steps: number;
+  lastEventType: string;
+  lastEventAt: number;
+  inToolPhase: boolean;
+  activeTool?: string;
+}
+
 export interface SessionRunInput {
   worktreeDir: string;
   repoPath: string;
@@ -44,6 +70,11 @@ export interface SessionRunInput {
   model: string;
   mode: AgentMode;
   timeoutMs: number;
+  ttftTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  toolIdleTimeoutMs?: number;
+  loopThreshold?: number;
+  onProgress?: (ev: SessionProgressEvent) => void;
   jobId?: string;
   agentName?: string;
   allowAuto?: boolean;
@@ -56,6 +87,9 @@ export interface SessionRunOutput {
   stderr?: string;
   rateLimited?: boolean;
   timedOut?: boolean;
+  stopReason?: StopReason;
+  loopDetail?: string;
+  endedByLength?: boolean;
   usage?: SessionUsage;
 }
 
@@ -68,10 +102,10 @@ export type ProfileConfig = "auto" | ModelProfile;
 export type AccessMode = "free" | "free+go";
 
 const FREE_MODELS_CASCADE = [
-  "opencode/deepseek-v4.1-flash-free",
-  "opencode/mimo-v2.6-flash-free",
-  "opencode/nemotron-3.5-lightning-free",
   "opencode/hy4-flash-free",
+  "opencode/mimo-v2.6-flash-free",
+  "opencode/deepseek-v4.1-flash-free",
+  "opencode/nemotron-3.5-lightning-free",
 ] as const;
 
 export const FREE_TIER_MODELS: Record<Tier, readonly string[]> = {
@@ -185,20 +219,60 @@ export function detectRateLimit(text?: string): boolean {
   return Boolean(text && RATE_LIMIT_RE.test(text));
 }
 
-export function resolveMaxTimeoutSec(
-  env: Record<string, string | undefined> = process.env,
+function resolveIntEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  defaultValue: number,
+  min: number,
+  max: number,
 ): number {
-  const raw = env.OPENCODE_BRIDGE_MAX_TIMEOUT_SEC;
+  const raw = env[key];
   if (raw === undefined || raw.trim() === "") {
-    return 180;
+    return defaultValue;
   }
   const parsed = Number(raw.trim());
-  if (!Number.isInteger(parsed) || parsed < 10 || parsed > 600) {
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
     throw new Error(
-      `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC inválido: "${raw}". Debe ser un entero entre 10 y 600.`,
+      `${key} inválido: "${raw}". Debe ser un entero entre ${min} y ${max}.`,
     );
   }
   return parsed;
+}
+
+export function resolveMaxTimeoutSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return resolveIntEnv(env, "OPENCODE_BRIDGE_MAX_TIMEOUT_SEC", 600, 10, 1800);
+}
+
+export function resolveTtftTimeoutSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return resolveIntEnv(env, "OPENCODE_BRIDGE_TTFT_TIMEOUT_SEC", 40, 5, 300);
+}
+
+export function resolveIdleTimeoutSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return resolveIntEnv(env, "OPENCODE_BRIDGE_IDLE_TIMEOUT_SEC", 60, 10, 600);
+}
+
+export function resolveToolIdleTimeoutSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return resolveIntEnv(
+    env,
+    "OPENCODE_BRIDGE_TOOL_IDLE_TIMEOUT_SEC",
+    120,
+    15,
+    900,
+  );
+}
+
+export function resolveLoopThreshold(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return resolveIntEnv(env, "OPENCODE_BRIDGE_LOOP_THRESHOLD", 3, 2, 10);
 }
 
 export async function git(
@@ -292,7 +366,11 @@ export async function createWorktree(
     throw new Error(`git worktree add falló: ${added.stderr.trim()}`);
   }
 
-  let baseRef = initialRef;
+  const baseHead = await git(["rev-parse", "HEAD"], worktreeDir);
+  let baseRef =
+    baseHead.code === 0 && baseHead.stdout.trim()
+      ? baseHead.stdout.trim()
+      : initialRef;
   const untracked = await git(
     ["ls-files", "--others", "--exclude-standard", "-z"],
     repoPath,
@@ -417,6 +495,71 @@ export async function capturePatch(
   return { patchPath, diffStat };
 }
 
+export async function applySeedPatch(
+  worktreeDir: string,
+  patchPath: string,
+): Promise<string | undefined> {
+  const check = await git(
+    ["-c", "core.autocrlf=false", "apply", "--check", patchPath],
+    worktreeDir,
+  );
+  if (check.code !== 0) {
+    throw new Error(
+      `No se pudo re-aplicar el parche del job previo (git apply --check): ${check.stderr.trim() || check.stdout.trim()}`,
+    );
+  }
+  const apply = await git(
+    ["-c", "core.autocrlf=false", "apply", patchPath],
+    worktreeDir,
+  );
+  if (apply.code !== 0) {
+    throw new Error(
+      `No se pudo re-aplicar el parche del job previo (git apply): ${apply.stderr.trim() || apply.stdout.trim()}`,
+    );
+  }
+  const staged = await git(["add", "-A"], worktreeDir);
+  if (staged.code === 0) {
+    const committed = await git(
+      [
+        "-c",
+        "user.name=opencode-bridge",
+        "-c",
+        "user.email=bridge@local",
+        "commit",
+        "--no-gpg-sign",
+        "--no-verify",
+        "-m",
+        "bridge-resume-seed",
+      ],
+      worktreeDir,
+    );
+    if (committed.code === 0) {
+      const head = await git(["rev-parse", "HEAD"], worktreeDir);
+      if (head.code === 0 && head.stdout.trim()) {
+        return head.stdout.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+export async function hasWorktreeChanges(
+  worktreeDir: string,
+  cleanRef: string,
+): Promise<boolean> {
+  const [status, head] = await Promise.all([
+    git(["status", "--porcelain"], worktreeDir),
+    git(["rev-parse", "HEAD"], worktreeDir),
+  ]);
+  if (status.code === 0 && status.stdout.trim().length > 0) {
+    return true;
+  }
+  if (head.code === 0 && head.stdout.trim() && head.stdout.trim() !== cleanRef) {
+    return true;
+  }
+  return false;
+}
+
 export async function applyPatch(
   repoPath: string,
   patchPath: string,
@@ -460,13 +603,29 @@ export async function cleanupWorktree(
   await git(["worktree", "prune"], repoPath);
 }
 
+interface ResumeContextData {
+  prevJobId: string;
+  prevAgent: string;
+  prevModel?: string;
+  prevTier: Tier;
+  prevStopReason?: StopReason;
+  prevSteps: number;
+  prevDiffStat?: string;
+  prevSummary: string;
+  prevPatchPath?: string;
+}
+
 interface JobRecord {
   jobId: string;
   repoPath: string;
   task: string;
+  agentProfile: ResolvedAgentProfile;
   agentName: string;
   agentSource: AgentSource;
+  agentSelection: AgentSelectionMeta;
+  requestedTier?: Tier;
   tier: Tier;
+  activeTier?: Tier;
   mode: AgentMode;
   maxSteps: number;
   allowAuto: boolean;
@@ -476,10 +635,16 @@ interface JobRecord {
   useMemory: boolean;
   require_zdr?: boolean;
   exclude_family?: string;
+  resumeFromJobId?: string;
+  resumeContext?: ResumeContextData;
   status: JobStatus;
+  stopReason?: StopReason;
   modelUsed?: string;
   contextK?: number;
   usage?: SessionUsage;
+  liveProgress?: SessionProgressEvent;
+  routingPlan?: RoutingPlan;
+  routingAttempts: RoutingAttemptSummary[];
   stdoutSummary: string;
   stderr?: string;
   timedOut?: boolean;
@@ -535,15 +700,22 @@ export interface SpawnInput {
   use_memory?: boolean;
   require_zdr?: boolean;
   exclude_family?: string;
+  resume_from_job_id?: string;
 }
 
 export interface CatalogModelSummary {
   model: string;
+  provider?: "opencode" | "opencode-go";
   family?: string;
   zdr?: boolean;
   contextK?: number;
   inputPrice?: number;
   outputPrice?: number;
+  reasoning?: boolean;
+  activeMultiplier?: number;
+  effectiveCost?: number;
+  quotaCostPct?: number;
+  isAlphaOrBeta?: boolean;
 }
 
 export interface CatalogProvider {
@@ -552,6 +724,8 @@ export interface CatalogProvider {
   maybeRefreshInBackground(): void;
   notifyGoAuthFailure?(reason?: string): void;
   getModelEntriesSync?(): readonly CatalogModelSummary[];
+  hasCachedSnapshotSync?(): boolean;
+  ensureInitialized?(timeoutMs?: number): Promise<ModelProfile>;
 }
 
 /**
@@ -628,14 +802,27 @@ export interface TelemetryStoreProvider {
     models: readonly string[],
     opts?: { minRuns?: number; minSuccessRate?: number; windowMs?: number },
   ): string[];
+  getModelStats?(opts?: {
+    minRuns?: number;
+    minSuccessRate?: number;
+    windowMs?: number;
+  }): Record<string, ModelTelemetryStats>;
+  getAgentModelStats?(
+    agent: string,
+    days?: number,
+  ): Record<string, AgentModelPerformance>;
   recordAgentDailyStats?(entry: AgentDailyStatsInput): void;
 }
+
+const MAX_ATTEMPTS_PER_JOB = 6;
+const MAX_HANDOFFS_PER_JOB = 2;
 
 export class BridgeService {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly env: Record<string, string | undefined>;
   private readonly now: () => number;
-  private readonly breaker: TierCircuitBreaker;
+  private readonly breaker: ProgressiveCircuitBreaker;
+  private readonly freePressure: FreePressureTracker;
   private readonly maxConcurrent: number;
   private readonly catalog?: CatalogProvider;
   private readonly memory?: MemoryStoreProvider;
@@ -660,7 +847,12 @@ export class BridgeService {
   ) {
     this.env = opts?.env ?? process.env;
     this.now = opts?.now ?? Date.now;
-    this.breaker = new TierCircuitBreaker(this.now);
+    this.breaker = new ProgressiveCircuitBreaker(this.now);
+    this.freePressure = new FreePressureTracker(
+      this.now,
+      resolveFreeBurstLimit(this.env),
+      resolveFreeBurstWindowMs(this.env),
+    );
     this.catalog = opts?.catalog;
     this.memory = opts?.memory;
     this.telemetry = opts?.telemetry;
@@ -700,7 +892,7 @@ export class BridgeService {
     if (!task) throw new Error("task debe ser una cadena no vacía.");
 
     const maxTimeoutSec = resolveMaxTimeoutSec(this.env);
-    const timeoutSec = input.timeout_sec ?? Math.min(120, maxTimeoutSec);
+    const timeoutSec = input.timeout_sec ?? Math.min(600, maxTimeoutSec);
     if (
       !Number.isInteger(timeoutSec) ||
       timeoutSec < 10 ||
@@ -711,7 +903,30 @@ export class BridgeService {
       );
     }
 
-    const repoPath = await resolveRepo(input.repo_path, this.env);
+    const resumeId = input.resume_from_job_id?.trim();
+    let prevJob: JobRecord | undefined;
+    if (resumeId) {
+      prevJob = this.jobs.get(resumeId);
+      if (!prevJob) {
+        throw new Error(`Job previo no encontrado para reanudar: ${resumeId}`);
+      }
+      if (prevJob.status === "running") {
+        throw new Error(
+          `No se puede reanudar el job '${resumeId}' porque sigue en estado 'running'.`,
+        );
+      }
+    }
+
+    const repoPath = await resolveRepo(
+      input.repo_path?.trim() || prevJob?.repoPath,
+      this.env,
+    );
+    if (prevJob && repoPath !== prevJob.repoPath) {
+      throw new Error(
+        `repo_path incompatible para reanudar '${resumeId}': el job previo pertenece a '${prevJob.repoPath}'.`,
+      );
+    }
+
     const { agents } = discoverAgents({
       repoPath,
       homeDir: this.homeDir,
@@ -722,10 +937,20 @@ export class BridgeService {
       throw new Error("agent debe ser una cadena no vacía.");
     }
     const requestedAgent = input.agent?.trim();
-    let profile;
-    if (requestedAgent) {
-      profile = agents.get(requestedAgent);
-      if (!profile || profile.isLegacyAlias) {
+    let profile: ResolvedAgentProfile;
+    let agentSelection: AgentSelectionMeta;
+
+    if (requestedAgent === "auto") {
+      const autoPick = selectAgentForTask({
+        task,
+        mode: input.mode,
+        agents,
+      });
+      profile = autoPick.profile;
+      agentSelection = autoPick.selection;
+    } else if (requestedAgent) {
+      const found = agents.get(requestedAgent);
+      if (!found || found.isLegacyAlias) {
         const available = [...agents.values()]
           .filter((a) => !a.isLegacyAlias)
           .map((a) => `${a.name} (${a.source})`)
@@ -734,11 +959,26 @@ export class BridgeService {
           `Agente desconocido: '${requestedAgent}'. Disponibles: ${available || "ninguno"}.`,
         );
       }
-      if (input.mode !== undefined && input.mode !== profile.mode) {
+      if (input.mode !== undefined && input.mode !== found.mode) {
         throw new Error(
-          `Modo incompatible para el agente '${profile.name}': declaró '${profile.mode}', pero se pasó '${input.mode}'.`,
+          `Modo incompatible para el agente '${found.name}': declaró '${found.mode}', pero se pasó '${input.mode}'.`,
         );
       }
+      profile = found;
+      agentSelection = {
+        strategy: "explicit",
+        selected: found.name,
+        source: found.source,
+        reason: `explicit:${found.source}`,
+      };
+    } else if (prevJob && input.mode === undefined) {
+      profile = agents.get(prevJob.agentName) ?? prevJob.agentProfile;
+      agentSelection = {
+        strategy: "explicit",
+        selected: profile.name,
+        source: profile.source,
+        reason: `inherited_from:${prevJob.jobId.slice(0, 8)}`,
+      };
     } else {
       const legacyMode = input.mode ?? "worker";
       if (!["readonly", "worker"].includes(legacyMode)) {
@@ -747,12 +987,18 @@ export class BridgeService {
       const aliasName =
         legacyMode === "readonly" ? "subagent-readonly" : "subagent-worker";
       profile = agents.get(aliasName)!;
+      agentSelection = {
+        strategy: "legacy",
+        selected: profile.name,
+        source: profile.source,
+        reason: `legacy_mode:${legacyMode}`,
+      };
     }
 
-    const tier = input.tier ?? profile.defaultTier;
-    if (!["free", "fast", "reasoning"].includes(tier)) {
-      throw new Error(`tier inválido: ${tier}`);
+    if (input.tier !== undefined && !["free", "fast", "reasoning"].includes(input.tier)) {
+      throw new Error(`tier inválido: ${input.tier}`);
     }
+    const tier = input.tier ?? profile.defaultTier;
 
     const maxSteps = input.max_steps ?? profile.maxSteps;
     if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 30) {
@@ -765,13 +1011,31 @@ export class BridgeService {
       maxSteps,
     );
 
+    const resumeContext: ResumeContextData | undefined = prevJob
+      ? {
+          prevJobId: prevJob.jobId,
+          prevAgent: prevJob.agentName,
+          prevModel: prevJob.modelUsed,
+          prevTier: prevJob.activeTier ?? prevJob.tier,
+          prevStopReason: prevJob.stopReason,
+          prevSteps: prevJob.usage?.steps ?? 0,
+          prevDiffStat: prevJob.diffStat,
+          prevSummary: prevJob.stdoutSummary,
+          prevPatchPath:
+            !prevJob.applied && prevJob.patchPath ? prevJob.patchPath : undefined,
+        }
+      : undefined;
+
     const jobId = crypto.randomUUID();
     this.jobs.set(jobId, {
       jobId,
       repoPath,
       task,
+      agentProfile: profile,
       agentName: profile.name,
       agentSource: profile.source,
+      agentSelection,
+      requestedTier: input.tier,
       tier,
       mode: profile.mode,
       maxSteps,
@@ -782,7 +1046,10 @@ export class BridgeService {
       useMemory: input.use_memory ?? true,
       require_zdr: input.require_zdr === true ? true : undefined,
       exclude_family: input.exclude_family?.trim() || undefined,
+      resumeFromJobId: prevJob?.jobId,
+      resumeContext,
       status: "running",
+      routingAttempts: [],
       stdoutSummary: "",
       applied: false,
       startedAt: this.now(),
@@ -799,10 +1066,11 @@ export class BridgeService {
       mode: profile.mode,
       max_steps: maxSteps,
       repo_path: repoPath,
+      ...(resumeId ? { resumed_from_job_id: resumeId } : {}),
     };
   }
 
-  private orderModelsByHealth(models: string[]): string[] {
+  private orderModelsByHealthFallback(models: string[]): string[] {
     if (!this.telemetry || models.length <= 1) return models;
     try {
       return this.telemetry.orderByHealth(models);
@@ -811,19 +1079,12 @@ export class BridgeService {
     }
   }
 
-  private recordAttempt(
+  private recordAttemptStatus(
     model: string,
     tier: Tier,
     attemptStart: number,
-    out: SessionRunOutput,
-  ): TelemetryRunStatus {
-    const status: TelemetryRunStatus = out.timedOut
-      ? "timed_out"
-      : out.rateLimited || detectRateLimit(out.stderr)
-        ? "rate_limited"
-        : out.stderr
-          ? "failed"
-          : "ok";
+    status: TelemetryRunStatus,
+  ): void {
     if (this.telemetry) {
       try {
         this.telemetry.recordRun({
@@ -836,7 +1097,6 @@ export class BridgeService {
         // Non-blocking telemetry persistence
       }
     }
-    return status;
   }
 
   private recordDailyAttempt(
@@ -862,6 +1122,32 @@ export class BridgeService {
     }
   }
 
+  private buildHandoffTask(
+    baseTask: string,
+    opts: {
+      model: string;
+      stopReason: StopReason;
+      detail?: string;
+      steps: number;
+      maxSteps: number;
+      stdout: string;
+      diffStat?: string;
+    },
+  ): string {
+    const snippet = opts.stdout.trim();
+    const compactOut =
+      snippet.length > 1200 ? `${snippet.slice(0, 1197)}...` : snippet;
+    const header = [
+      `## Handoff automático de intento previo (modelo: ${opts.model}, motivo: ${opts.stopReason})`,
+      `- Pasos ejecutados antes del corte: ${opts.steps}/${opts.maxSteps}`,
+      ...(opts.detail ? [`- Detalle del corte: ${opts.detail} (evita repetir este patrón)`] : []),
+      `- Archivos modificados actualmente en el worktree: ${opts.diffStat || "ninguno"}`,
+      ...(compactOut ? [`- Avance previo:\n${compactOut}`] : []),
+      `Continúa exactamente desde el estado actual del worktree sin rehacer lo ya completado.`,
+    ].join("\n");
+    return `${header}\n\n${baseTask}`;
+  }
+
   private async runJob(jobId: string): Promise<void> {
     const job = this.jobs.get(jobId);
     if (!job) return;
@@ -874,37 +1160,92 @@ export class BridgeService {
       acquired = true;
       const created = await createWorktree(job.repoPath, jobId);
       worktreeDir = created.worktreeDir;
-      const baseRef = created.baseRef;
+      const patchBaseRef = created.baseRef;
+      let cleanRef = patchBaseRef;
+
+      if (job.resumeContext?.prevPatchPath) {
+        const seededRef = await applySeedPatch(
+          worktreeDir,
+          job.resumeContext.prevPatchPath,
+        );
+        if (seededRef) {
+          cleanRef = seededRef;
+        }
+      }
+
       const profileConfig = resolveProfileConfig(this.env);
-      const profile =
+      if (profileConfig === "auto" && this.catalog?.ensureInitialized) {
+        await this.catalog.ensureInitialized(8000);
+      }
+      let currentProfile: ModelProfile =
         profileConfig === "auto"
           ? (this.catalog?.getEffectiveProfileSync() ?? "free")
           : profileConfig;
-      const cachedTiers = this.catalog?.getCachedTiersSync(profile);
       this.catalog?.maybeRefreshInBackground();
-      const catalogEntries = this.catalog?.getModelEntriesSync?.() ?? [];
+
       const envRequireZdr = parseBoolEnv(this.env.OPENCODE_BRIDGE_REQUIRE_ZDR);
       const envExcludeModels = parseCsvEnv(this.env.OPENCODE_BRIDGE_EXCLUDE_MODELS);
-      const filters = {
-        requireZdr: job.require_zdr === true || envRequireZdr,
-        excludeFamily: job.exclude_family,
-        excludeModels: envExcludeModels,
+      const requireZdr = job.require_zdr === true || envRequireZdr;
+      const excludeFamilies = [job.exclude_family, job.agentProfile.excludeFamily]
+        .map((s) => s?.trim())
+        .filter((s): s is string => Boolean(s));
+
+      const applyCandidateFilters = (
+        models: readonly string[],
+        entries: readonly CatalogModelSummary[],
+      ): string[] => {
+        let out = filterCandidateModels(models, entries, {
+          requireZdr,
+          excludeFamily: excludeFamilies[0],
+          excludeModels: envExcludeModels,
+        });
+        for (let idx = 1; idx < excludeFamilies.length; idx++) {
+          out = filterCandidateModels(out, entries, {
+            excludeFamily: excludeFamilies[idx],
+          });
+        }
+        return out;
       };
-      let models = filterCandidateModels(
-        resolveTierModels(this.env, cachedTiers, profile)[job.tier],
+
+      const catalogEntries = this.catalog?.getModelEntriesSync?.() ?? [];
+      const cachedTiers = this.catalog?.getCachedTiersSync(currentProfile);
+      const freeModels = applyCandidateFilters(
+        resolveTierModels(this.env, cachedTiers, currentProfile).free,
         catalogEntries,
-        filters,
       );
-      if (models.length === 0) {
-        nextStatus = "failed";
-        job.stderr =
-          `Filtros de privacidad descartaron todos los candidatos del tier '${job.tier}' ` +
-          `(require_zdr=${filters.requireZdr ? "true" : "false"}, ` +
-          `exclude_family='${job.exclude_family ?? ""}'). Job abortado sin ejecutar el subagente.`;
-        return;
-      }
-      models = this.orderModelsByHealth(models);
-      let downgradedToFree = false;
+      const freeSnapshot = this.freePressure.getSnapshot(
+        freeModels,
+        this.breaker.getCooldowns(),
+      );
+
+      const rawAllowReasoning =
+        this.env.OPENCODE_BRIDGE_ALLOW_REASONING_ESCALATION;
+      const allowReasoningEscalation =
+        rawAllowReasoning === undefined || rawAllowReasoning.trim() === ""
+          ? true
+          : !["0", "false", "no"].includes(
+              rawAllowReasoning.trim().toLowerCase(),
+            );
+
+      const routingPlan = resolveRoutingPlan({
+        profile: currentProfile,
+        agentProfile: job.agentProfile,
+        requestedTier: job.requestedTier,
+        maxSteps: job.maxSteps,
+        task: job.task,
+        isResume: Boolean(job.resumeContext),
+        resumePrevStopReason: job.resumeContext?.prevStopReason,
+        resumePrevTier: job.resumeContext?.prevTier,
+        freePressure: {
+          recentFreeRuns: freeSnapshot.recentFreeRuns,
+          isUnderPressure: freeSnapshot.isUnderPressure,
+          allFreeInCooldown: freeSnapshot.allFreeInCooldown,
+        },
+        allowReasoningEscalation,
+      });
+      job.routingPlan = routingPlan;
+      job.tier = routingPlan.effectiveTier;
+
       const ctx =
         this.memory && job.useMemory
           ? this.memory.buildContextBlock({
@@ -913,30 +1254,176 @@ export class BridgeService {
               topic: job.contextTopic,
             })
           : "";
-      const effectiveTask = ctx ? `${ctx}\n\n## Tarea\n${job.task}` : job.task;
 
-      for (let i = 0; i < models.length; i++) {
-        const model = this.breaker.pickAvailable(models);
-        if (!model) {
-          nextStatus = "rate_limited";
-          job.stderr = "Todos los modelos del tier están en enfriamiento por cuota.";
-          return;
+      const resumePrefix = job.resumeContext
+        ? [
+            `## Continuación de sesión previa (${job.resumeContext.prevJobId.slice(0, 8)})`,
+            `- Especialista previo: ${job.resumeContext.prevAgent} | Modelo: ${job.resumeContext.prevModel ?? "desconocido"} | Motivo de corte: ${job.resumeContext.prevStopReason ?? "parcial"}`,
+            `- Pasos previos: ${job.resumeContext.prevSteps}`,
+            ...(job.resumeContext.prevDiffStat
+              ? [`- Cambios heredados en este worktree:\n${job.resumeContext.prevDiffStat}`]
+              : []),
+            ...(job.resumeContext.prevSummary
+              ? [
+                  `- Última salida previa:\n${
+                    job.resumeContext.prevSummary.length > 1000
+                      ? `${job.resumeContext.prevSummary.slice(0, 997)}...`
+                      : job.resumeContext.prevSummary
+                  }`,
+                ]
+              : []),
+          ].join("\n")
+        : "";
+
+      const baseEffectiveTask = [
+        ctx,
+        resumePrefix,
+        ctx || resumePrefix ? `## Tarea\n${job.task}` : job.task,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const getOrderedCandidatesForTier = (
+        tier: Tier,
+        profileNow: ModelProfile,
+      ): { filtered: string[]; ordered: string[] } => {
+        const entriesNow = this.catalog?.getModelEntriesSync?.() ?? catalogEntries;
+        const tiersNow = this.catalog?.getCachedTiersSync(profileNow);
+        const raw = resolveTierModels(this.env, tiersNow, profileNow)[tier];
+        const filtered = applyCandidateFilters(raw, entriesNow);
+        if (filtered.length <= 1) {
+          return { filtered, ordered: filtered };
         }
+        const isEnvOverride = Boolean(this.env[TIER_ENV_KEYS[tier]]?.trim());
+
+        let modelStats: Record<string, ModelTelemetryStats> | undefined;
+        let agentModelStats: Record<string, AgentModelPerformance> | undefined;
+        try {
+          modelStats = this.telemetry?.getModelStats?.();
+        } catch {
+          modelStats = undefined;
+        }
+        try {
+          agentModelStats = this.telemetry?.getAgentModelStats?.(job.agentName);
+        } catch {
+          agentModelStats = undefined;
+        }
+
+        // Preserve compatibility with minimal TelemetryStoreProvider mocks that only expose orderByHealth
+        if (!modelStats && this.telemetry?.orderByHealth) {
+          const fallbackOrdered = this.orderModelsByHealthFallback(filtered);
+          return { filtered, ordered: fallbackOrdered };
+        }
+
+        const ordered = scoreCandidateModels(filtered, {
+          tier,
+          capability: routingPlan.capability,
+          signals: routingPlan.signals,
+          catalogEntries: entriesNow,
+          modelStats,
+          agentModelStats,
+          preferredModels: job.agentProfile.preferredModels,
+          freeModelUsageCounts: freeSnapshot.modelUsageCounts,
+          isEnvOverride,
+        });
+        return { filtered, ordered };
+      };
+
+      const ttftTimeoutMs = resolveTtftTimeoutSec(this.env) * 1000;
+      const idleTimeoutMs =
+        (job.agentProfile.idleTimeoutSec ?? resolveIdleTimeoutSec(this.env)) *
+        1000;
+      const toolIdleTimeoutMs =
+        Math.max(
+          job.agentProfile.idleTimeoutSec ?? 0,
+          resolveToolIdleTimeoutSec(this.env),
+        ) * 1000;
+      const loopThreshold = resolveLoopThreshold(this.env);
+
+      let tierCascade = [...routingPlan.tierCascade];
+      let tierIdx = 0;
+      let attempts = 0;
+      let handoffs = 0;
+      let downgradedToFree = false;
+      let currentTask = baseEffectiveTask;
+      let lastStopReason: StopReason = "error";
+      let lastOut: SessionRunOutput | undefined;
+      let anyFilteredCandidates = false;
+      const triedModels = new Set<string>();
+
+      const hasMoreCandidates = (fromTierIdx: number): boolean => {
+        for (let t = fromTierIdx; t < tierCascade.length; t++) {
+          const { ordered } = getOrderedCandidatesForTier(
+            tierCascade[t]!,
+            currentProfile,
+          );
+          const remaining = ordered.filter((m) => !triedModels.has(m));
+          if (this.breaker.pickAvailable(remaining)) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      while (tierIdx < tierCascade.length && attempts < MAX_ATTEMPTS_PER_JOB) {
+        const activeTier = tierCascade[tierIdx]!;
+        const { filtered, ordered } = getOrderedCandidatesForTier(
+          activeTier,
+          currentProfile,
+        );
+        if (filtered.length === 0) {
+          if (tierIdx === 0 && tierCascade.length === 1) {
+            nextStatus = "failed";
+            job.stopReason = "error";
+            job.stderr =
+              `Filtros de privacidad descartaron todos los candidatos del tier '${activeTier}' ` +
+              `(require_zdr=${requireZdr ? "true" : "false"}, ` +
+              `exclude_family='${excludeFamilies.join(",") || ""}'). Job abortado sin ejecutar el subagente.`;
+            return;
+          }
+          tierIdx++;
+          continue;
+        }
+        anyFilteredCandidates = true;
+
+        const remainingInTier = ordered.filter((m) => !triedModels.has(m));
+        const model = this.breaker.pickAvailable(remainingInTier);
+        if (!model) {
+          tierIdx++;
+          continue;
+        }
+
+        triedModels.add(model);
+        attempts++;
         job.modelUsed = model;
+        job.activeTier = activeTier;
+        if (activeTier === "free") {
+          this.freePressure.recordFreeAttempt(model);
+        }
+
         const attemptStart = this.now();
         const out = await this.executor.run({
           worktreeDir,
           repoPath: job.repoPath,
-          task: effectiveTask,
+          task: currentTask,
           model,
           mode: job.mode,
           timeoutMs: job.timeoutSec * 1000,
+          ttftTimeoutMs,
+          idleTimeoutMs,
+          toolIdleTimeoutMs,
+          loopThreshold,
+          onProgress: (ev) => {
+            job.liveProgress = ev;
+          },
           jobId: job.jobId,
           agentName: toCompiledAgentId(job.agentName),
           allowAuto: job.allowAuto,
           maxSteps: job.maxSteps,
           effectiveOpencodeConfig: job.effectiveOpencodeConfig,
         });
+        lastOut = out;
+
         const entriesNow =
           this.catalog?.getModelEntriesSync?.() ?? catalogEntries;
         let enrichedAttemptUsage: SessionUsage | undefined;
@@ -947,7 +1434,29 @@ export class BridgeService {
           job.contextK = enriched.contextK;
         }
 
-        if (out.usage?.stoppedByMaxSteps) {
+        const stopReason: StopReason = out.usage?.stoppedByMaxSteps
+          ? "max_steps"
+          : out.stopReason
+            ? out.stopReason
+            : out.timedOut
+              ? "hard_timeout"
+              : out.rateLimited || detectRateLimit(out.stderr)
+                ? "rate_limited"
+                : out.stderr
+                  ? "error"
+                  : "completed";
+        lastStopReason = stopReason;
+
+        const attemptRecord: RoutingAttemptSummary = {
+          model,
+          tier: activeTier,
+          stop_reason: stopReason,
+          steps: out.usage?.steps ?? 0,
+          duration_ms: this.now() - attemptStart,
+        };
+        job.routingAttempts.push(attemptRecord);
+
+        if (stopReason === "max_steps") {
           this.recordDailyAttempt(
             job.agentName,
             model,
@@ -957,12 +1466,13 @@ export class BridgeService {
           const rawOut = out.stdout?.trim();
           job.stdoutSummary = rawOut
             ? truncateSummary(out.stdout)
-            : `[max_steps] Subagente detenido tras alcanzar el límite de ${out.usage.steps}/${job.maxSteps} pasos sin síntesis final.`;
+            : `[max_steps] Subagente detenido tras alcanzar el límite de ${out.usage?.steps ?? job.maxSteps}/${job.maxSteps} pasos sin síntesis final.`;
           if (job.mode === "worker") {
-            const cap = await capturePatch(worktreeDir, baseRef, jobId);
+            const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
             job.patchPath = cap.patchPath;
             job.diffStat = cap.diffStat;
           }
+          job.stopReason = "max_steps";
           nextStatus = "max_steps";
           return;
         }
@@ -975,28 +1485,147 @@ export class BridgeService {
             detectAuthError(out.stderr),
         );
         if (!isGoAuthDowngrade) {
-          const attemptStatus = this.recordAttempt(
-            model,
-            job.tier,
-            attemptStart,
-            out,
-          );
-          this.recordDailyAttempt(
-            job.agentName,
-            model,
-            attemptStatus,
-            enrichedAttemptUsage,
-          );
+          if (stopReason === "completed") {
+            this.recordAttemptStatus(model, activeTier, attemptStart, "ok");
+            this.recordDailyAttempt(
+              job.agentName,
+              model,
+              "ok",
+              enrichedAttemptUsage,
+            );
+          } else if (stopReason === "hard_timeout") {
+            if ((out.usage?.steps ?? 0) < 2) {
+              this.recordAttemptStatus(
+                model,
+                activeTier,
+                attemptStart,
+                "timed_out",
+              );
+            }
+            this.recordDailyAttempt(
+              job.agentName,
+              model,
+              "timed_out",
+              enrichedAttemptUsage,
+            );
+          } else if (
+            stopReason === "ttft_timeout" ||
+            stopReason === "idle_stall"
+          ) {
+            this.recordAttemptStatus(
+              model,
+              activeTier,
+              attemptStart,
+              "timed_out",
+            );
+            this.recordDailyAttempt(
+              job.agentName,
+              model,
+              "timed_out",
+              enrichedAttemptUsage,
+            );
+          } else if (stopReason === "rate_limited") {
+            this.recordAttemptStatus(
+              model,
+              activeTier,
+              attemptStart,
+              "rate_limited",
+            );
+            this.recordDailyAttempt(
+              job.agentName,
+              model,
+              "rate_limited",
+              enrichedAttemptUsage,
+            );
+          } else {
+            this.recordAttemptStatus(model, activeTier, attemptStart, "failed");
+            this.recordDailyAttempt(
+              job.agentName,
+              model,
+              "failed",
+              enrichedAttemptUsage,
+            );
+          }
         }
 
-        if (out.timedOut) {
+        if (isGoAuthDowngrade) {
+          downgradedToFree = true;
+          this.catalog?.notifyGoAuthFailure?.(out.stderr);
+          currentProfile = "free";
+          if (job.mode === "worker") {
+            await resetWorktree(worktreeDir, cleanRef);
+          }
+          const { filtered: freeFiltered } = getOrderedCandidatesForTier(
+            activeTier,
+            "free",
+          );
+          if (freeFiltered.length === 0) {
+            nextStatus = "failed";
+            job.stopReason = "error";
+            job.stderr =
+              `Tras el downgrade a free, ningún candidato cumple los filtros ` +
+              `(require_zdr=${requireZdr ? "true" : "false"}, ` +
+              `exclude_family='${excludeFamilies.join(",") || ""}'). Job abortado.`;
+            return;
+          }
+          tierCascade = [activeTier];
+          tierIdx = 0;
+          triedModels.clear();
+          continue;
+        }
+
+        if (stopReason === "completed") {
+          this.breaker.markSuccess(model);
+          job.stdoutSummary = truncateSummary(out.stdout ?? "");
+          if (job.mode === "worker") {
+            const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
+            job.patchPath = cap.patchPath;
+            job.diffStat = cap.diffStat;
+          }
+          const shouldAutoSave = Boolean(
+            job.contextTopic || (job.mode === "worker" && job.diffStat),
+          );
+          if (this.memory && job.useMemory && shouldAutoSave) {
+            const summaryParts = [
+              job.diffStat ? `diff: ${job.diffStat}` : "",
+              job.stdoutSummary,
+            ]
+              .filter(Boolean)
+              .join(" | ");
+            if (summaryParts) {
+              const compact =
+                summaryParts.length > 600
+                  ? `${summaryParts.slice(0, 597)}...`
+                  : summaryParts;
+              const autoTopic = job.contextTopic
+                ? `${job.contextTopic}:last`
+                : `job:${job.jobId.slice(0, 8)}`;
+              try {
+                this.memory.save({
+                  repoPath: job.repoPath,
+                  topic: autoTopic,
+                  content: compact,
+                  source: "subagent",
+                });
+              } catch {
+                // Non-blocking memory persistence
+              }
+            }
+          }
+          job.stopReason = "completed";
+          nextStatus = "done";
+          return;
+        }
+
+        if (stopReason === "hard_timeout") {
           nextStatus = "failed";
           job.timedOut = true;
+          job.stopReason = "hard_timeout";
           job.stdoutSummary = truncateSummary(out.stdout ?? "");
           job.stderr = out.stderr || "Timeout alcanzado.";
           if (job.mode === "worker") {
             try {
-              const cap = await capturePatch(worktreeDir, baseRef, jobId);
+              const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
               job.patchPath = cap.patchPath;
               job.diffStat = cap.diffStat;
             } catch {
@@ -1005,91 +1634,172 @@ export class BridgeService {
           }
           return;
         }
-        if (out.rateLimited || detectRateLimit(out.stderr)) {
-          this.breaker.markRateLimited(model);
+
+        if (stopReason === "ttft_timeout") {
+          this.breaker.markTransientFailure(model, 60_000);
           if (job.mode === "worker") {
-            await resetWorktree(worktreeDir, baseRef);
+            await resetWorktree(worktreeDir, cleanRef);
           }
-          continue;
-        }
-        if (out.stderr) {
-          if (isGoAuthDowngrade) {
-            downgradedToFree = true;
-            this.catalog?.notifyGoAuthFailure?.(out.stderr);
-            if (job.mode === "worker") {
-              await resetWorktree(worktreeDir, baseRef);
-            }
-            models = filterCandidateModels(
-              resolveTierModels(
-                this.env,
-                this.catalog?.getCachedTiersSync("free"),
-                "free",
-              )[job.tier],
-              this.catalog?.getModelEntriesSync?.() ?? catalogEntries,
-              filters,
-            );
-            if (models.length === 0) {
-              nextStatus = "failed";
-              job.stderr =
-                `Tras el downgrade a free, ningún candidato cumple los filtros ` +
-                `(require_zdr=${filters.requireZdr ? "true" : "false"}, ` +
-                `exclude_family='${job.exclude_family ?? ""}'). Job abortado.`;
-              return;
-            }
-            models = this.orderModelsByHealth(models);
-            i = -1;
+          if (attempts < MAX_ATTEMPTS_PER_JOB && hasMoreCandidates(tierIdx)) {
             continue;
           }
           nextStatus = "failed";
+          job.timedOut = true;
+          job.stopReason = "ttft_timeout";
           job.stdoutSummary = truncateSummary(out.stdout ?? "");
-          job.stderr = out.stderr;
+          job.stderr = out.stderr || "Timeout de arranque (TTFT).";
           return;
         }
 
-        job.stdoutSummary = truncateSummary(out.stdout ?? "");
-        if (job.mode === "worker") {
-          const cap = await capturePatch(worktreeDir, baseRef, jobId);
-          job.patchPath = cap.patchPath;
-          job.diffStat = cap.diffStat;
-        }
-        const shouldAutoSave = Boolean(
-          job.contextTopic || (job.mode === "worker" && job.diffStat),
-        );
-        if (this.memory && job.useMemory && shouldAutoSave) {
-          const summaryParts = [
-            job.diffStat ? `diff: ${job.diffStat}` : "",
-            job.stdoutSummary,
-          ]
-            .filter(Boolean)
-            .join(" | ");
-          if (summaryParts) {
-            const compact =
-              summaryParts.length > 600
-                ? `${summaryParts.slice(0, 597)}...`
-                : summaryParts;
-            const autoTopic = job.contextTopic
-              ? `${job.contextTopic}:last`
-              : `job:${job.jobId.slice(0, 8)}`;
+        if (
+          stopReason === "rate_limited" ||
+          stopReason === "idle_stall" ||
+          stopReason === "loop_detected"
+        ) {
+          if (stopReason === "rate_limited") {
+            this.breaker.markRateLimited(model, out.stderr);
+          } else {
+            this.breaker.markTransientFailure(model, 60_000);
+          }
+
+          const hasStepProgress = (out.usage?.steps ?? 0) >= 1;
+          const hasTextProgress = (out.stdout?.trim().length ?? 0) > 0;
+          const hasMeaningfulProgress =
+            stopReason === "rate_limited"
+              ? hasStepProgress
+              : hasStepProgress || hasTextProgress;
+
+          // If a free model stalls or loops, escalate straight to the next tier when available
+          if (
+            stopReason !== "rate_limited" &&
+            activeTier === "free" &&
+            tierIdx + 1 < tierCascade.length
+          ) {
+            tierIdx++;
+          }
+
+          const canContinue =
+            attempts < MAX_ATTEMPTS_PER_JOB && hasMoreCandidates(tierIdx);
+
+          if (!hasMeaningfulProgress) {
+            if (job.mode === "worker") {
+              await resetWorktree(worktreeDir, cleanRef);
+            }
+            if (canContinue) {
+              continue;
+            }
+          } else if (canContinue && handoffs < MAX_HANDOFFS_PER_JOB) {
+            handoffs++;
+            attemptRecord.handoff = true;
+            let partialStat: string | undefined;
+            if (job.mode === "worker") {
+              try {
+                await git(["add", "-N", "."], worktreeDir);
+                const st = await git(
+                  ["-c", "core.autocrlf=false", "diff", "--stat", patchBaseRef],
+                  worktreeDir,
+                );
+                if (st.code === 0) partialStat = st.stdout.trim() || undefined;
+              } catch {
+                // Best effort diff stat
+              }
+            }
+            currentTask = this.buildHandoffTask(baseEffectiveTask, {
+              model,
+              stopReason,
+              detail: out.loopDetail || out.stderr,
+              steps: out.usage?.steps ?? 0,
+              maxSteps: job.maxSteps,
+              stdout: out.stdout ?? "",
+              diffStat: partialStat,
+            });
+            continue;
+          }
+
+          // Cannot retry/handoff further: preserve partial state & stop cleanly
+          nextStatus = stopReason === "rate_limited" ? "rate_limited" : "failed";
+          job.timedOut = stopReason === "idle_stall";
+          job.stopReason = stopReason;
+          job.stdoutSummary = truncateSummary(out.stdout ?? "");
+          job.stderr = out.stderr;
+          if (job.mode === "worker") {
             try {
-              this.memory.save({
-                repoPath: job.repoPath,
-                topic: autoTopic,
-                content: compact,
-                source: "subagent",
-              });
+              const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
+              job.patchPath = cap.patchPath;
+              job.diffStat = cap.diffStat;
             } catch {
-              // Non-blocking memory persistence
+              // Best effort capture
             }
           }
+          return;
         }
-        nextStatus = "done";
+
+        // Plain error
+        nextStatus = "failed";
+        job.stopReason = "error";
+        job.stdoutSummary = truncateSummary(out.stdout ?? "");
+        job.stderr = out.stderr;
+        if (job.mode === "worker") {
+          try {
+            if (await hasWorktreeChanges(worktreeDir, cleanRef)) {
+              const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
+              job.patchPath = cap.patchPath;
+              job.diffStat = cap.diffStat;
+            }
+          } catch {
+            // Best effort capture
+          }
+        }
         return;
       }
 
-      nextStatus = "rate_limited";
-      job.stderr = "Todos los modelos del tier devolvieron límite de cuota.";
+      if (!anyFilteredCandidates) {
+        nextStatus = "failed";
+        job.stopReason = "error";
+        job.stderr =
+          `Filtros de privacidad descartaron todos los candidatos disponibles ` +
+          `(require_zdr=${requireZdr ? "true" : "false"}, ` +
+          `exclude_family='${excludeFamilies.join(",") || ""}'). Job abortado sin ejecutar el subagente.`;
+        return;
+      }
+
+      if (lastStopReason === "rate_limited" || attempts === 0) {
+        nextStatus = "rate_limited";
+        job.stopReason = "rate_limited";
+        job.stderr =
+          attempts === 0
+            ? "Todos los modelos del tier están en enfriamiento por cuota."
+            : "Todos los modelos disponibles devolvieron límite de cuota.";
+        if (job.mode === "worker" && lastOut) {
+          try {
+            const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
+            job.patchPath = cap.patchPath;
+            job.diffStat = cap.diffStat;
+          } catch {
+            // Best effort
+          }
+        }
+        return;
+      }
+
+      nextStatus = "failed";
+      job.stopReason = lastStopReason;
+      job.timedOut =
+        lastStopReason === "ttft_timeout" || lastStopReason === "idle_stall";
+      job.stdoutSummary = truncateSummary(lastOut?.stdout ?? "");
+      job.stderr = lastOut?.stderr || `Job detenido (${lastStopReason}).`;
+      if (job.mode === "worker") {
+        try {
+          const cap = await capturePatch(worktreeDir, patchBaseRef, jobId);
+          job.patchPath = cap.patchPath;
+          job.diffStat = cap.diffStat;
+        } catch {
+          // Best effort
+        }
+      }
     } catch (err) {
       nextStatus = "failed";
+      job.stopReason = "error";
       job.stderr = err instanceof Error ? err.message : String(err);
     } finally {
       if (worktreeDir) {
@@ -1157,13 +1867,57 @@ export class BridgeService {
       };
     }
 
+    const nowMs = this.now();
+    const progressPayload =
+      job.status === "running"
+        ? {
+            steps: job.liveProgress?.steps ?? 0,
+            max_steps: job.maxSteps,
+            elapsed_sec: Math.max(0, Math.round((nowMs - job.startedAt) / 1000)),
+            idle_sec: Math.max(
+              0,
+              Math.round(
+                (nowMs - (job.liveProgress?.lastEventAt ?? job.startedAt)) /
+                  1000,
+              ),
+            ),
+            last_event: job.liveProgress?.lastEventType ?? "starting",
+            ...(job.liveProgress?.activeTool
+              ? { active_tool: job.liveProgress.activeTool }
+              : {}),
+          }
+        : undefined;
+
+    const routingPayload = job.routingPlan
+      ? {
+          ...(job.routingPlan.requestedTier
+            ? { requested_tier: job.routingPlan.requestedTier }
+            : {}),
+          effective_tier: job.activeTier ?? job.routingPlan.effectiveTier,
+          ...(job.routingPlan.promotedFrom
+            ? { promoted_from: job.routingPlan.promotedFrom }
+            : {}),
+          promotion_reasons: job.routingPlan.promotionReasons,
+          agent_selection: job.agentSelection,
+          attempts: job.routingAttempts,
+        }
+      : undefined;
+
+    const canResume =
+      job.status !== "running" &&
+      job.status !== "done" &&
+      Boolean(job.patchPath || job.stdoutSummary || job.usage?.steps);
+
     return {
       job_id: job.jobId,
       status: job.status,
+      ...(job.stopReason ? { stop_reason: job.stopReason } : {}),
       ...(job.timedOut ? { timed_out: true } : {}),
       agent: job.agentName,
       agent_source: job.agentSource,
       ...(job.modelUsed ? { model: job.modelUsed } : {}),
+      ...(progressPayload ? { progress: progressPayload } : {}),
+      ...(routingPayload ? { routing: routingPayload } : {}),
       stdout_summary: job.stdoutSummary,
       ...(job.stderr ? { stderr: job.stderr } : {}),
       ...(job.diffStat !== undefined ? { diff_stat: job.diffStat } : {}),
@@ -1171,6 +1925,7 @@ export class BridgeService {
       ...(usagePayload ? { usage: usagePayload } : {}),
       has_patch: Boolean(job.patchPath),
       applied: job.applied,
+      ...(job.status !== "running" ? { can_resume: canResume } : {}),
     };
   }
 
@@ -1210,23 +1965,6 @@ export class BridgeService {
     if (!job) {
       return { job_id: jobId, applied: false, error: `Job no encontrado: ${jobId}` };
     }
-    if (job.status === "max_steps" && opts?.allowPartial !== true) {
-      return {
-        job_id: jobId,
-        applied: false,
-        error:
-          "El job finalizó en 'max_steps' (parcial). Pasa allow_partial: true tras revisar el diff si deseas aplicarlo.",
-      };
-    }
-    const canApplyTimedOut =
-      job.status === "failed" && job.timedOut === true && Boolean(job.patchPath);
-    if (job.status !== "done" && job.status !== "max_steps" && !canApplyTimedOut) {
-      return {
-        job_id: jobId,
-        applied: false,
-        error: `El job está en estado '${job.status}', debe ser 'done'.`,
-      };
-    }
     if (job.mode !== "worker") {
       return {
         job_id: jobId,
@@ -1240,6 +1978,25 @@ export class BridgeService {
         applied: false,
         error: "Los cambios de este job ya fueron aplicados.",
       };
+    }
+    if (job.status !== "done") {
+      if (!job.patchPath) {
+        return {
+          job_id: jobId,
+          applied: false,
+          error: `El job está en estado '${job.status}'${job.stopReason ? ` (${job.stopReason})` : ""}, debe ser 'done'.`,
+        };
+      }
+      if (opts?.allowPartial !== true) {
+        return {
+          job_id: jobId,
+          applied: false,
+          error:
+            `El job finalizó en estado parcial '${job.status}'` +
+            `${job.stopReason ? ` (${job.stopReason})` : ""}. ` +
+            `Pasa allow_partial: true tras revisar diff_preview si deseas aplicarlo, o reanuda con resume_from_job_id.`,
+        };
+      }
     }
     if (!job.patchPath) {
       job.applied = true;
@@ -1276,6 +2033,11 @@ export interface AgentSummaryItem {
   tier: Tier;
   max_steps: number;
   description: string;
+  tags?: string[];
+  preferred_models?: string[];
+  exclude_family?: string;
+  allow_escalation?: boolean;
+  idle_timeout_sec?: number;
 }
 
 export interface ModelMatrixSnapshotLike {
@@ -1289,6 +2051,12 @@ export interface ModelMatrixSnapshotLike {
   tiers: Record<ModelProfile, Record<Tier, string[]>>;
   matrixMarkdown: string;
 }
+
+const SOURCE_ORDER: Record<AgentSource, number> = {
+  project: 0,
+  global: 1,
+  builtin: 2,
+};
 
 /**
  * Builds the `get_model_matrix` payload cleanly with injectable dependencies for tests.
@@ -1328,6 +2096,10 @@ export async function buildModelMatrixResponse(opts: {
 
   const agents: AgentSummaryItem[] = [...discovered.agents.values()]
     .filter((a) => !a.isLegacyAlias)
+    .sort((a, b) => {
+      const s = SOURCE_ORDER[a.source] - SOURCE_ORDER[b.source];
+      return s !== 0 ? s : a.name.localeCompare(b.name);
+    })
     .map((a) => ({
       name: a.name,
       source: a.source,
@@ -1335,6 +2107,15 @@ export async function buildModelMatrixResponse(opts: {
       tier: a.defaultTier,
       max_steps: a.maxSteps,
       description: a.description,
+      ...(a.tags ? { tags: a.tags } : {}),
+      ...(a.preferredModels ? { preferred_models: a.preferredModels } : {}),
+      ...(a.excludeFamily ? { exclude_family: a.excludeFamily } : {}),
+      ...(a.allowEscalation !== undefined
+        ? { allow_escalation: a.allowEscalation }
+        : {}),
+      ...(a.idleTimeoutSec !== undefined
+        ? { idle_timeout_sec: a.idleTimeoutSec }
+        : {}),
     }));
 
   const warnings: AgentDiscoveryWarning[] = discovered.warnings;

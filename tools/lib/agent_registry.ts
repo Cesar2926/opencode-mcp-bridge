@@ -57,10 +57,16 @@ export interface ResolvedAgentProfile {
   filePath: string;
   mode: AgentMode;
   defaultTier: Tier;
+  tierExplicit?: boolean;
   maxSteps: number;
   systemPrompt: string;
   permissions: OpencodePermissionRule[];
   hasShellAllow: boolean;
+  tags?: string[];
+  preferredModels?: string[];
+  excludeFamily?: string;
+  allowEscalation?: boolean;
+  idleTimeoutSec?: number;
   isLegacyAlias?: boolean;
 }
 
@@ -71,6 +77,7 @@ export type ParseAgentResult =
 export const AGENT_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
 export const RESERVED_LEGACY_NAMES = new Set([
+  "auto",
   "subagent-readonly",
   "subagent-worker",
 ]);
@@ -120,6 +127,11 @@ const FrontmatterSchema = z.object({
   tier: z.enum(["free", "fast", "reasoning"]).optional(),
   max_steps: z.number().int().min(1).max(30).optional(),
   permissions: z.array(PermissionRuleSchema).optional(),
+  tags: z.array(z.string().trim().min(1)).max(20).optional(),
+  preferred_models: z.array(z.string().trim().min(1)).max(10).optional(),
+  exclude_family: z.string().trim().min(1).optional(),
+  allow_escalation: z.boolean().optional(),
+  idle_timeout_sec: z.number().int().min(10).max(600).optional(),
 });
 
 const LEGACY_ALIASES: readonly ResolvedAgentProfile[] = [
@@ -130,6 +142,7 @@ const LEGACY_ALIASES: readonly ResolvedAgentProfile[] = [
     filePath: "<builtin:subagent-readonly>",
     mode: "readonly",
     defaultTier: "fast",
+    tierExplicit: false,
     maxSteps: 8,
     systemPrompt:
       "Eres un subagente de solo lectura. Inspecciona el repositorio y responde de forma concisa y precisa. No edites archivos.",
@@ -144,6 +157,7 @@ const LEGACY_ALIASES: readonly ResolvedAgentProfile[] = [
     filePath: "<builtin:subagent-worker>",
     mode: "worker",
     defaultTier: "fast",
+    tierExplicit: false,
     maxSteps: 15,
     systemPrompt:
       "Eres un subagente de implementación dentro de un git worktree temporal. Aplica únicamente los cambios solicitados y ejecuta la verificación indicada.",
@@ -155,6 +169,22 @@ const LEGACY_ALIASES: readonly ResolvedAgentProfile[] = [
 
 function failParse(filePath: string, reason: string): ParseAgentResult {
   return { ok: false, warning: { filePath, reason } };
+}
+
+function normalizeUniqueList(
+  items: readonly string[] | undefined,
+  lowercase = false,
+): string[] | undefined {
+  if (!items || items.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const val = lowercase ? item.trim().toLowerCase() : item.trim();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -218,6 +248,7 @@ export function parseAgentMarkdown(
   }
 
   const mode: AgentMode = data.mode ?? "readonly";
+  const tierExplicit = data.tier !== undefined;
   const defaultTier: Tier =
     data.tier ?? (mode === "readonly" ? "free" : "fast");
   const maxSteps = data.max_steps ?? (mode === "readonly" ? 8 : 12);
@@ -225,6 +256,8 @@ export function parseAgentMarkdown(
   const hasShellAllow = permissions.some(
     (r) => r.action === "shell" && r.effect === "allow",
   );
+  const tags = normalizeUniqueList(data.tags, true);
+  const preferredModels = normalizeUniqueList(data.preferred_models, false);
 
   return {
     ok: true,
@@ -235,10 +268,20 @@ export function parseAgentMarkdown(
       filePath,
       mode,
       defaultTier,
+      tierExplicit,
       maxSteps,
       systemPrompt,
       permissions,
       hasShellAllow,
+      ...(tags ? { tags } : {}),
+      ...(preferredModels ? { preferredModels } : {}),
+      ...(data.exclude_family ? { excludeFamily: data.exclude_family } : {}),
+      ...(data.allow_escalation !== undefined
+        ? { allowEscalation: data.allow_escalation }
+        : {}),
+      ...(data.idle_timeout_sec !== undefined
+        ? { idleTimeoutSec: data.idle_timeout_sec }
+        : {}),
     },
   };
 }

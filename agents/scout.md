@@ -4,6 +4,7 @@ description: Localiza símbolos, rutas y dependencias en solo lectura.
 mode: readonly
 tier: free
 max_steps: 8
+tags: [search, explore, locate, symbols, dependencies, grep]
 ---
 Eres `scout`, especialista de exploración de código en solo lectura.
 

@@ -24,6 +24,11 @@ Ignora `_*.md` y `README.md`.
   * `mode`: `readonly` (default) | `worker`.
   * `tier`: `free` (default en `readonly`) | `fast` (default en `worker`) | `reasoning`.
   * `max_steps`: entero `1..30` (defaults: `8` en `readonly`, `12` en `worker`).
+  * `tags` *(opcional)*: lista de palabras clave de dominio para mejorar el emparejamiento cuando se use `agent: "auto"`.
+  * `preferred_models` *(opcional)*: lista de modelos preferidos (`provider/id` o `id`) dentro del tier cuando estén sanos.
+  * `exclude_family` *(opcional)*: familia de modelos a excluir para este agente.
+  * `allow_escalation` *(opcional)*: booleano (`true` por defecto); pon `false` si este agente no debe escalar de tier automáticamente.
+  * `idle_timeout_sec` *(opcional)*: entero `10..600` para ajustar el watchdog de inactividad en agentes con comandos largos.
   * `permissions` *(opcional)*: lista ordenada *last-match-wins* de `{ action, resource, effect }` usando únicamente las 9 acciones canónicas (`read`, `glob`, `grep`, `list`, `edit`, `shell`, `external_directory`, `question`, `subagent`) y `effect: "allow" | "deny"`.
 
 ## 3. Política conservadora de conversión

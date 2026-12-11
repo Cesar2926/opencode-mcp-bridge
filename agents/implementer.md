@@ -4,6 +4,7 @@ description: Implementa un cambio acotado y actualiza sus tests en el mismo spaw
 mode: worker
 tier: fast
 max_steps: 15
+tags: [implement, feature, fix, build, code, tests]
 permissions:
   - action: shell
     resource: "*"

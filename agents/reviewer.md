@@ -2,8 +2,9 @@
 name: reviewer
 description: Primera pasada de revisión sobre un diff; devuelve hallazgos por severidad.
 mode: readonly
-tier: free
+tier: fast
 max_steps: 8
+tags: [review, diff, audit, security, code-review]
 permissions:
   - action: shell
     resource: "git diff*"

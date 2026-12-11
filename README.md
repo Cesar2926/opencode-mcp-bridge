@@ -63,23 +63,25 @@ Para cada job, el puente compila una configuración temporal de OpenCode v2.5.0 
 
 | Especialista (`agent`) | `mode` | `tier` default | `max_steps` | Permisos clave | Propósito |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | `readonly` | `free` | `8` | `read`, `glob`, `grep`, `list` (sin `shell`) | Localiza símbolos, rutas y dependencias. |
+| `scout` | `readonly` | `free` | `8` | `read`, `glob`, `grep`, `list` (sin `shell`) | Localiza símbolos, rutas y dependencias breves (autopromociona a `fast` si es extenso). |
 | `bug-hunter` | `readonly` | `reasoning` | `10` | `read`/`glob`/`grep`/`list` + `git diff*`, `git log*` | Diagnóstico de causa raíz desde logs e historial. |
-| `reviewer` | `readonly` | `free` | `8` | `read`/`glob`/`grep`/`list` + `git diff*`/`status*`/`log*` | Auditoría inicial de un diff ordenada por severidad. |
+| `reviewer` | `readonly` | `fast` | `8` | `read`/`glob`/`grep`/`list` + `git diff*`/`status*`/`log*` | Auditoría inicial de un diff ordenada por severidad. |
 | `implementer` | `worker` | `fast` | `15` | `edit` + `shell` (bajo *hard floor*) | Implementa cambios acotados y sus tests en un spawn. |
 | `test-writer` | `worker` | `fast` | `12` | `edit` + `shell` (bajo *hard floor*) | Escribe o repara suites independientes. |
-| `refactorer` | `worker` | `free` | `12` | `edit` + `shell` (bajo *hard floor*) | Limpieza estructural verificando typecheck/tests. |
-| `doc-updater` | `worker` | `free` | `8` | `edit` (sin `shell`) | Sincroniza documentación con el código actual. |
+| `refactorer` | `worker` | `fast` | `12` | `edit` + `shell` (bajo *hard floor*) | Limpieza estructural verificando typecheck/tests. |
+| `doc-updater` | `worker` | `free` | `8` | `edit` (sin `shell`) | Sincroniza documentación corta con el código (autopromociona a `fast` si es extenso). |
 
-Puedes sobrescribir o añadir especialistas propios colocando archivos `*.md` (frontmatter YAML + prompt) con precedencia `<repo>/.opencode/agents/` > `~/.opencode/agents/` > built-ins (`agents/`). Consulta [skills/import-agents/SKILL.md](skills/import-agents/SKILL.md) si deseas migrar agentes previos de `.gemini/` o `.claude/` bajo revisión manual.
+Puedes sobrescribir o añadir especialistas propios colocando archivos `*.md` (frontmatter YAML + prompt) con precedencia `<repo>/.opencode/agents/` > `~/.opencode/agents/` > built-ins (`agents/`). Además de `name`, `description`, `mode`, `tier`, `max_steps` y `permissions`, puedes declarar campos opcionales de enrutamiento (`tags`, `preferred_models`, `exclude_family`, `allow_escalation`, `idle_timeout_sec`). Al usar `agent: "auto"` (o consultar `get_model_matrix(view="agents")`), el puente prioriza los agentes personalizados (`project` > `global` > `builtin`). Consulta [skills/import-agents/SKILL.md](skills/import-agents/SKILL.md) si deseas migrar agentes previos de `.gemini/` o `.claude/` bajo revisión manual.
 
 ```markdown
 ---
 name: sql-auditor
 description: Audita consultas SQL y migraciones en solo lectura.
 mode: readonly
-tier: free
+tier: fast
 max_steps: 8
+tags: [sql, database, migrations, audit]
+preferred_models: [opencode-go/glm-5.3-flash]
 ---
 Revisa únicamente consultas SQL e índices. No edites archivos.
 ```
@@ -88,19 +90,26 @@ Revisa únicamente consultas SQL e índices. No edites archivos.
 
 | Herramienta | Parámetros clave | Descripción |
 | :--- | :--- | :--- |
-| `spawn_opencode_agent` | `task`, `agent?`, `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `max_steps?` (`1..30`), `timeout_sec?` (`10..180`, ampliable hasta `600` con `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC`), `repo_path?`, `context_topic?`, `use_memory?`, `require_zdr?`, `exclude_family?` | Resuelve el especialista (o alias legacy si omites `agent`), crea un `git worktree` temporal, inyecta contexto táctico si aplica y lanza el subagente con `--archived`; retorna `job_id`, `agent` y `max_steps`. |
-| `get_agent_result` | `job_id`, `wait_sec?` (`0..60`), `include_diff?` (`boolean`) | Devuelve `status` (`running` \| `done` \| `max_steps` \| `failed` \| `rate_limited`), `agent`, `agent_source`, `model`, `usage` (`steps`, `max_steps`, tokens, `context_pct`, `cost_usd`), `stdout_summary` (≤4000 chars), `diff_stat`, `diff_preview?`, `has_patch` y `applied`. |
-| `apply_agent_changes` | `job_id`, `allow_partial?` (`boolean`) | Valida con `git apply --check` y aplica el parche sobre el repo del job (`done`, o `max_steps` únicamente con `allow_partial: true`). |
-| `get_model_matrix` | `repo_path?`, `view?` (`full` \| `agents`), `refresh?` (`boolean`) | Con `view: "agents"` devuelve únicamente la lista compacta de especialistas descubiertos y `warnings[]` (sin cargar el catálogo); con `view: "full"` incluye además cascadas, cooldowns, salud (`telemetry`) y agregados por agente (`telemetry_by_agent`, ventana 7 días). |
+| `spawn_opencode_agent` | `task`, `agent?` (nombre, `'auto'` o legacy por modo), `tier?` (`free` \| `fast` \| `reasoning`), `mode?` (`readonly` \| `worker`), `max_steps?` (`1..30`), `timeout_sec?` (`10..600`, ampliable hasta `1800` con `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC`), `repo_path?`, `context_topic?`, `use_memory?`, `require_zdr?`, `exclude_family?`, `resume_from_job_id?` | Resuelve el especialista (incluyendo `agent: "auto"` con prioridad `project > global > builtin`), aplica enrutamiento inteligente híbrido (`free+go`), re-siembra parche previo si se pasa `resume_from_job_id` y lanza el subagente con watchdog multi-señal. |
+| `get_agent_result` | `job_id`, `wait_sec?` (`0..60`), `include_diff?` (`boolean`) | Devuelve `status` (`running` \| `done` \| `max_steps` \| `failed` \| `rate_limited`), `stop_reason`, `progress` en vivo mientras corre, `routing`, `agent`, `agent_source`, `model`, `usage`, `stdout_summary` (≤4000 chars), `diff_stat`, `diff_preview?`, `has_patch`, `applied` y `can_resume`. |
+| `apply_agent_changes` | `job_id`, `allow_partial?` (`boolean`) | Valida con `git apply --check` y aplica el parche sobre el repo del job (`done`; cualquier parche parcial como `max_steps`, `idle_stall`, `loop_detected` o `hard_timeout` exige `allow_partial: true`). |
+| `get_model_matrix` | `repo_path?`, `view?` (`full` \| `agents`), `refresh?` (`boolean`) | Con `view: "agents"` devuelve únicamente la lista compacta de especialistas ordenada por `project > global > builtin` y `warnings[]` (sin cargar el catálogo); con `view: "full"` incluye además cascadas, cooldowns, salud (`telemetry`) y agregados por agente (`telemetry_by_agent`, ventana 7 días). |
 | `subagent_memory` | `action` (`save` \| `search` \| `clear`), `repo_path?`, `topic?`, `content?`, `query?`, `limit?` | Memoria táctica compartida por repo en `bun:sqlite` FTS5 (`.cache/memory.db`) sin añadir esquemas MCP al subagente. |
 
 ## Variables de entorno opcionales
 
 | Variable | Uso |
 | :--- | :--- |
-| `OPENCODE_BRIDGE_PROFILE` | Modo del perfil: `"auto"` por defecto (detecta automáticamente `free` vs `free+go` verificando `opencode models` + sonda cacheada y degrada en caliente a `free` si Go devuelve `401`/`403`), `"free"` (fuerza solo `opencode/*-free`) o `"go"` (fuerza cascadas `opencode-go/*` sin sonda). |
+| `OPENCODE_BRIDGE_PROFILE` | Modo del perfil: `"auto"` por defecto (espera inicialización del catálogo al primer job para evitar caer a `free`, detecta `free` vs `free+go` y degrada en caliente a `free` ante `401`/`403`), `"free"` o `"go"`. |
 | `OPENCODE_BRIDGE_MAX_CONCURRENT_JOBS` | Límite máximo de subagentes CLI ejecutándose en paralelo (entero `>= 1`, por defecto `3`). |
-| `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC` | Amplía el límite superior de `timeout_sec` en `spawn_opencode_agent` (entero `10..600`; por defecto `180`). |
+| `OPENCODE_BRIDGE_MAX_TIMEOUT_SEC` | Techo máximo de seguridad de `timeout_sec` en `spawn_opencode_agent` (entero `10..1800`; por defecto `600`). |
+| `OPENCODE_BRIDGE_TTFT_TIMEOUT_SEC` | Timeout de arranque hasta el primer evento NDJSON del modelo (entero `5..300`; por defecto `40`). Si expira, hace fallback automático. |
+| `OPENCODE_BRIDGE_IDLE_TIMEOUT_SEC` | Timeout de inactividad entre eventos NDJSON (entero `10..600`; por defecto `60`). |
+| `OPENCODE_BRIDGE_TOOL_IDLE_TIMEOUT_SEC` | Timeout de inactividad extendido mientras corre una herramienta/shell (entero `15..900`; por defecto `120`). |
+| `OPENCODE_BRIDGE_LOOP_THRESHOLD` | Repeticiones consecutivas idénticas (tool, error o `length`) antes de cortar un bucle y escalar/handoff (entero `2..10`; por defecto `3`). |
+| `OPENCODE_BRIDGE_FREE_BURST_LIMIT` | Lanzamientos `free` en la ventana deslizante tras los cuales el router promociona automáticamente a `fast` (entero `1..20`; por defecto `3`). |
+| `OPENCODE_BRIDGE_FREE_BURST_WINDOW_SEC` | Ventana deslizante del detector de ráfagas `free` (entero `60..3600` segundos; por defecto `600`). |
+| `OPENCODE_BRIDGE_ALLOW_REASONING_ESCALATION` | `true` por defecto; pon `false` para limitar el escalado automático hasta `fast` sin subir a `reasoning`. |
 | `OPENCODE_BRIDGE_CATALOG_TTL_HOURS` | Intervalo de refresco automático del catálogo local (horas, por defecto `6`). |
 | `OPENCODE_BRIDGE_ALLOW_CONTRIBUTOR` | `1` / `true` para incluir modelos `*-contributor*` y modelos con `training: true` en la selección automática (excluidos por defecto). |
 | `OPENCODE_BRIDGE_REQUIRE_ZDR` | `1` / `true` para exigir Zero Data Retention (`zdr: true`, modo *fail-closed*) en la selección automática y al ejecutar jobs. |

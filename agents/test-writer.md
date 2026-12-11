@@ -4,6 +4,7 @@ description: Escribe o repara suites de tests independientes sin alterar producc
 mode: worker
 tier: fast
 max_steps: 12
+tags: [test, unit-test, spec, tdd, coverage]
 permissions:
   - action: shell
     resource: "*"

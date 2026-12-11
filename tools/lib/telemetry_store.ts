@@ -31,6 +31,18 @@ export interface AgentTelemetryStats {
   models: Record<string, { runs: number; okRuns: number; totalCostUsd: number }>;
 }
 
+export interface AgentModelPerformance {
+  model: string;
+  runs: number;
+  okRuns: number;
+  maxStepsRuns: number;
+  failedRuns: number;
+  rateLimitedRuns: number;
+  timedOutRuns: number;
+  avgSteps: number;
+  totalCostUsd: number;
+}
+
 export interface ModelTelemetryStats {
   totalRuns: number;
   okRuns: number;
@@ -331,6 +343,65 @@ export class ModelTelemetryStore {
         cacheReadTokens: item.cacheReadTokens,
         totalCostUsd: round6(item.costSum),
         models: item.models,
+      };
+    }
+    return out;
+  }
+
+  getAgentModelStats(
+    agent: string,
+    days = 14,
+  ): Record<string, AgentModelPerformance> {
+    const cleanAgent = agent.trim();
+    if (!cleanAgent) return {};
+    const safeDays = Math.max(
+      1,
+      Math.floor(Number.isFinite(days) ? days : 14),
+    );
+    const cutoffDate = formatUtcDateBucket(
+      this.now() - (safeDays - 1) * MS_PER_DAY,
+    );
+
+    const rows = this.db
+      .query(
+        `SELECT
+           model,
+           SUM(runs) AS runs,
+           SUM(ok_runs) AS ok_runs,
+           SUM(max_steps_runs) AS max_steps_runs,
+           SUM(failed_runs) AS failed_runs,
+           SUM(rate_limited_runs) AS rate_limited_runs,
+           SUM(timed_out_runs) AS timed_out_runs,
+           SUM(steps_sum) AS steps_sum,
+           SUM(cost_usd) AS cost_usd
+         FROM agent_daily_stats
+         WHERE date_bucket >= ? AND agent = ?
+         GROUP BY model`,
+      )
+      .all(cutoffDate, cleanAgent) as Array<{
+      model: string;
+      runs: number;
+      ok_runs: number;
+      max_steps_runs: number;
+      failed_runs: number;
+      rate_limited_runs: number;
+      timed_out_runs: number;
+      steps_sum: number;
+      cost_usd: number;
+    }>;
+
+    const out: Record<string, AgentModelPerformance> = {};
+    for (const row of rows) {
+      out[row.model] = {
+        model: row.model,
+        runs: row.runs,
+        okRuns: row.ok_runs,
+        maxStepsRuns: row.max_steps_runs,
+        failedRuns: row.failed_runs,
+        rateLimitedRuns: row.rate_limited_runs,
+        timedOutRuns: row.timed_out_runs,
+        avgSteps: row.runs > 0 ? round2(row.steps_sum / row.runs) : 0,
+        totalCostUsd: round6(row.cost_usd),
       };
     }
     return out;

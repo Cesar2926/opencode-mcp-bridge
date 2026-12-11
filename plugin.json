@@ -1,16 +1,16 @@
 {
   "name": "opencode-mcp-bridge",
   "displayName": "OpenCode MCP Bridge",
-  "version": "0.2.0",
-  "description": "Puente MCP asíncrono hacia subagentes especializados OpenCode v2.5.0+ en git worktrees aislados por tier, con control max_steps y telemetría por especialista.",
+  "version": "0.3.0",
+  "description": "Puente MCP asíncrono hacia subagentes OpenCode v2.5.0+ con enrutamiento inteligente por tarea, prioridad a agentes personalizados, watchdog por actividad y continuación entre sesiones.",
   "author": {
     "name": "César Ostos"
   },
   "repository": "https://github.com/Cesar2926/opencode-mcp-bridge",
   "suggestedPrompts": [
-    "Delega al especialista scout la localización de símbolos en este módulo",
+    "Lista los subagentes OpenCode disponibles (incluyendo personalizados) con get_model_matrix(view='agents')",
+    "Delega automáticamente al mejor agente disponible usando agent='auto'",
     "Delega al especialista implementer este cambio acotado junto con sus tests",
-    "Delega al especialista bug-hunter el diagnóstico de causa raíz de este error",
-    "Lista los subagentes OpenCode disponibles en este repositorio con get_model_matrix(view='agents')"
+    "Delega al especialista bug-hunter el diagnóstico de causa raíz de este error"
   ]
 }
