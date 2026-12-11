@@ -92,28 +92,42 @@ export class CliSessionExecutor implements SessionExecutor {
     });
 
     let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
       proc.kill();
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // El proceso ya terminó
+        }
+      }, 2000);
     }, input.timeoutMs);
 
     try {
       const [code, rawStdout, rawStderr] = await Promise.all([
-        proc.exited,
+        proc.exited.finally(() => {
+          if (killTimer) clearTimeout(killTimer);
+        }),
         new Response(proc.stdout).text(),
         new Response(proc.stderr).text(),
       ]);
 
+      const { text, errorText } = parseCliNdjson(rawStdout);
+
       if (timedOut) {
         const secs = Math.round(input.timeoutMs / 1000);
+        const partialErr = errorText || rawStderr.trim();
         return {
-          stdout: "",
+          stdout: text,
           timedOut: true,
-          stderr: `Timeout alcanzado tras ${secs}s`,
+          stderr: partialErr
+            ? `Timeout alcanzado tras ${secs}s (${partialErr})`
+            : `Timeout alcanzado tras ${secs}s`,
         };
       }
 
-      const { text, errorText } = parseCliNdjson(rawStdout);
       if (code !== 0 || errorText) {
         const combinedErr =
           errorText ||
@@ -128,6 +142,7 @@ export class CliSessionExecutor implements SessionExecutor {
       return { stdout: text };
     } finally {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
     }
   }
 }

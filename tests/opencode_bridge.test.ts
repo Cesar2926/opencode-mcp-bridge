@@ -2031,4 +2031,66 @@ describe("BridgeService & WorktreeManager", () => {
       store.close();
     }
   });
+
+  test("27. preserva stdout parcial y parche del worktree en timeout para poder aplicarlo", async () => {
+    // 1. CliSessionExecutor conserva NDJSON parcial cuando vence timeoutMs
+    const cliDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-cli-to-"));
+    tempDirs.push(cliDir);
+    const slowScript = path.join(cliDir, "slow_partial.ts");
+    await Bun.write(
+      slowScript,
+      [
+        'console.log(JSON.stringify({ type: "text", part: { messageID: "m1", text: "progreso parcial" } }));',
+        "await new Promise((r) => setTimeout(r, 5000));",
+      ].join("\n"),
+    );
+
+    const cliExec = new CliSessionExecutor([process.execPath, slowScript]);
+    const cliOut = await cliExec.run({
+      worktreeDir: cliDir,
+      repoPath: cliDir,
+      task: "lento con progreso",
+      model: "test-model",
+      mode: "readonly",
+      timeoutMs: 150,
+    });
+    expect(cliOut.timedOut).toBe(true);
+    expect(cliOut.stdout).toBe("progreso parcial");
+    expect(cliOut.stderr).toContain("Timeout alcanzado");
+
+    // 2. BridgeService captura el diff parcial en worker y permite applyAgentChanges
+    const repo = await createTempRepo();
+    const svc = new BridgeService(
+      new MockExecutor(async (input) => {
+        await Bun.write(path.join(input.worktreeDir, "parcial.txt"), "avance 1\n");
+        return {
+          stdout: "edite parcial.txt antes del timeout",
+          timedOut: true,
+          stderr: "Timeout alcanzado tras 10s",
+        };
+      }),
+    );
+
+    const job = await svc.spawnAgent({
+      task: "hacer cambios parciales",
+      tier: "free",
+      mode: "worker",
+      repo_path: repo,
+      timeout_sec: 10,
+    });
+    const res = await waitDone(svc, job.job_id);
+    expect(res.status).toBe("failed");
+    expect(res.timed_out).toBe(true);
+    expect(res.stdout_summary).toContain("edite parcial.txt");
+    expect(res.has_patch).toBe(true);
+    expect(res.diff_stat).toContain("parcial.txt");
+
+    const withDiff = svc.getAgentResult(job.job_id, { includeDiff: true });
+    expect(withDiff.diff_preview).toContain("avance 1");
+
+    const applied = await svc.applyAgentChanges(job.job_id);
+    expect(applied.applied).toBe(true);
+    expect(await Bun.file(path.join(repo, "parcial.txt")).text()).toBe("avance 1\n");
+    expect(await exists(path.join(os.tmpdir(), `opencode-wt-${job.job_id}`))).toBe(false);
+  });
 });

@@ -430,6 +430,7 @@ interface JobRecord {
   modelUsed?: string;
   stdoutSummary: string;
   stderr?: string;
+  timedOut?: boolean;
   diffStat?: string;
   patchPath?: string;
   applied: boolean;
@@ -776,8 +777,18 @@ export class BridgeService {
 
         if (out.timedOut) {
           nextStatus = "failed";
+          job.timedOut = true;
           job.stdoutSummary = truncateSummary(out.stdout ?? "");
           job.stderr = out.stderr || "Timeout alcanzado.";
+          if (job.mode === "worker") {
+            try {
+              const cap = await capturePatch(worktreeDir, baseRef, jobId);
+              job.patchPath = cap.patchPath;
+              job.diffStat = cap.diffStat;
+            } catch {
+              // No bloquear el reporte de timeout si falla la captura parcial
+            }
+          }
           return;
         }
         if (out.rateLimited || detectRateLimit(out.stderr)) {
@@ -899,6 +910,7 @@ export class BridgeService {
     return {
       job_id: job.jobId,
       status: job.status,
+      ...(job.timedOut ? { timed_out: true } : {}),
       ...(job.modelUsed ? { model: job.modelUsed } : {}),
       stdout_summary: job.stdoutSummary,
       ...(job.stderr ? { stderr: job.stderr } : {}),
@@ -945,7 +957,9 @@ export class BridgeService {
     if (!job) {
       return { job_id: jobId, applied: false, error: `Job no encontrado: ${jobId}` };
     }
-    if (job.status !== "done") {
+    const canApplyTimedOut =
+      job.status === "failed" && job.timedOut === true && Boolean(job.patchPath);
+    if (job.status !== "done" && !canApplyTimedOut) {
       return {
         job_id: jobId,
         applied: false,
