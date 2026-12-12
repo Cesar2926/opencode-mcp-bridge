@@ -14,6 +14,7 @@ import {
   type SessionUsage,
   type StopReason,
 } from "./bridge_core.ts";
+import { resolvePluginRoot } from "./plugin_paths.ts";
 
 let verifiedOpencodeOk = false;
 
@@ -506,10 +507,8 @@ export async function killProcessTree(pid?: number): Promise<void> {
 }
 
 export class CliSessionExecutor implements SessionExecutor {
-  private readonly opencodeConfigPath = path.resolve(
-    import.meta.dir,
-    "..",
-    "..",
+  private readonly opencodeConfigPath = path.join(
+    resolvePluginRoot(),
     "opencode.json",
   );
 

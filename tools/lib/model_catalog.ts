@@ -17,6 +17,7 @@ import {
   killProcessTree,
   parseCliNdjson,
 } from "./cli_executor.ts";
+import { resolvePluginDataDir, resolvePluginRoot } from "./plugin_paths.ts";
 
 export interface GoProbeResult {
   ok: boolean;
@@ -652,7 +653,7 @@ async function defaultFetchGoModels(): Promise<Record<string, any> | null> {
 }
 
 async function defaultProbeGoModel(model: string): Promise<GoProbeResult> {
-  const opencodeConfigPath = path.resolve(import.meta.dir, "..", "..", "opencode.json");
+  const opencodeConfigPath = path.join(resolvePluginRoot(), "opencode.json");
   try {
     const proc = Bun.spawn(
       [...buildCliArgs({ mode: "readonly", model }), "Reply OK"],
@@ -731,8 +732,7 @@ export class ModelCatalogManager {
   constructor(opts?: ModelCatalogOptions) {
     this.env = opts?.env ?? process.env;
     this.cacheDir =
-      opts?.cacheDir ??
-      (this.env.PLUGIN_DATA || path.resolve(import.meta.dir, "..", "..", ".cache"));
+      opts?.cacheDir ?? resolvePluginDataDir(import.meta.dir, this.env);
     this.now = opts?.now ?? Date.now;
     const rawTtl = Number(this.env.OPENCODE_BRIDGE_CATALOG_TTL_HOURS);
     this.ttlHours = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 6;

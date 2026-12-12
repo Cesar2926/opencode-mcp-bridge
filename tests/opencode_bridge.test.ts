@@ -32,6 +32,10 @@ import {
   ModelCatalogManager,
 } from "../tools/lib/model_catalog.ts";
 import { SubagentMemoryStore } from "../tools/lib/memory_store.ts";
+import {
+  resolvePluginDataDir,
+  resolvePluginRoot,
+} from "../tools/lib/plugin_paths.ts";
 import { ModelTelemetryStore } from "../tools/lib/telemetry_store.ts";
 
 class MockExecutor implements SessionExecutor {
@@ -3241,5 +3245,121 @@ describe("BridgeService & WorktreeManager", () => {
     expect(doneRes.status).toBe("done");
     // preferred_models del agente custom sql-auditor priorizó opencode-go/glm-5.3-flash
     expect(doneRes.model).toBe("opencode-go/glm-5.3-flash");
+  });
+
+  test("38. resolvePluginRoot/DataDir y bundle dist/opencode_bridge.js portátil sin node_modules", async () => {
+    const pluginDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-plugin-root-"));
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-plugin-data-"));
+    const outsideCwd = await fs.mkdtemp(path.join(os.tmpdir(), "oc-outside-cwd-"));
+    tempDirs.push(pluginDir, dataDir, outsideCwd);
+
+    const repoRoot = path.resolve(import.meta.dir, "..");
+    await fs.mkdir(path.join(pluginDir, "dist"), { recursive: true });
+    await fs.mkdir(path.join(pluginDir, "tools", "lib"), { recursive: true });
+    await fs.copyFile(
+      path.join(repoRoot, "dist", "opencode_bridge.js"),
+      path.join(pluginDir, "dist", "opencode_bridge.js"),
+    );
+    await fs.copyFile(
+      path.join(repoRoot, "plugin.json"),
+      path.join(pluginDir, "plugin.json"),
+    );
+    await fs.copyFile(
+      path.join(repoRoot, "opencode.json"),
+      path.join(pluginDir, "opencode.json"),
+    );
+    await fs.cp(path.join(repoRoot, "agents"), path.join(pluginDir, "agents"), {
+      recursive: true,
+    });
+
+    // Resolución unitaria: fallback por plugin.json desde dist/ y tools/lib/, y prioridad de env
+    expect(resolvePluginRoot(path.join(pluginDir, "dist"), {})).toBe(
+      path.resolve(pluginDir),
+    );
+    expect(resolvePluginRoot(path.join(pluginDir, "tools", "lib"), {})).toBe(
+      path.resolve(pluginDir),
+    );
+    expect(
+      resolvePluginRoot(outsideCwd, { PLUGIN_ROOT: pluginDir }),
+    ).toBe(path.resolve(pluginDir));
+    expect(
+      resolvePluginDataDir(path.join(pluginDir, "dist"), {}),
+    ).toBe(path.join(path.resolve(pluginDir), ".cache"));
+    expect(
+      resolvePluginDataDir(path.join(pluginDir, "dist"), { PLUGIN_DATA: dataDir }),
+    ).toBe(path.resolve(dataDir));
+
+    // Handshake real del bundle aislado sin node_modules y con cwd externo
+    const repo = await createTempRepo();
+    const cleanEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (k !== "REPO_PATH" && v !== undefined) {
+        cleanEnv[k] = v;
+      }
+    }
+    cleanEnv.PLUGIN_ROOT = pluginDir;
+    cleanEnv.PLUGIN_DATA = dataDir;
+
+    const transport = new StdioClientTransport({
+      command: "bun",
+      args: [path.join(pluginDir, "dist", "opencode_bridge.js")],
+      cwd: outsideCwd,
+      env: cleanEnv,
+    });
+    const client = new Client({ name: "bundle-test-client", version: "0.1.0" });
+
+    try {
+      await client.connect(transport);
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual([
+        "apply_agent_changes",
+        "get_agent_result",
+        "get_model_matrix",
+        "spawn_opencode_agent",
+        "subagent_memory",
+      ]);
+
+      const matrixCall = await client.callTool({
+        name: "get_model_matrix",
+        arguments: { view: "agents" },
+      });
+      const matrixPayload = JSON.parse(
+        (matrixCall.content as Array<{ text: string }>)[0]!.text,
+      ) as {
+        agents: Array<{ name: string; source: string }>;
+        warnings: unknown[];
+      };
+      expect(matrixPayload.warnings).toEqual([]);
+      expect(
+        matrixPayload.agents
+          .filter((a) => a.source === "builtin")
+          .map((a) => a.name)
+          .sort(),
+      ).toEqual([
+        "bug-hunter",
+        "doc-updater",
+        "implementer",
+        "refactorer",
+        "reviewer",
+        "scout",
+        "test-writer",
+      ]);
+
+      const memCall = await client.callTool({
+        name: "subagent_memory",
+        arguments: {
+          action: "save",
+          repo_path: repo,
+          topic: "bundle-check",
+          content: "ok desde PLUGIN_DATA",
+        },
+      });
+      expect(memCall.isError).not.toBe(true);
+      expect(await exists(path.join(dataDir, "memory.db"))).toBe(true);
+      expect(await exists(path.join(pluginDir, ".cache"))).toBe(false);
+      expect(await exists(path.join(outsideCwd, ".cache"))).toBe(false);
+    } finally {
+      await client.close();
+    }
   });
 });

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "bun run tools/opencode_bridge.ts",
+    "build": "bun build tools/opencode_bridge.ts --target=bun --outfile=dist/opencode_bridge.js",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "smoke": "bun run scripts/smoke_tiers.ts",

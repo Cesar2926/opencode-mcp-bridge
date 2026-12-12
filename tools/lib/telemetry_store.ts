@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { resolvePluginDataDir } from "./plugin_paths.ts";
 
 export type TelemetryRunStatus = "ok" | "failed" | "rate_limited" | "timed_out";
 export type AgentDailyRunStatus = TelemetryRunStatus | "max_steps";
@@ -124,10 +125,7 @@ export class ModelTelemetryStore {
     this.windowMs = opts?.windowMs ?? DEFAULT_WINDOW_MS;
     this.dbPath =
       opts?.dbPath ??
-      path.join(
-        env.PLUGIN_DATA || path.resolve(import.meta.dir, "..", "..", ".cache"),
-        "telemetry.db",
-      );
+      path.join(resolvePluginDataDir(import.meta.dir, env), "telemetry.db");
 
     if (this.dbPath !== ":memory:") {
       mkdirSync(path.dirname(this.dbPath), { recursive: true });

@@ -8,12 +8,14 @@ Plugin nativo de Antigravity con servidor MCP (`stdio`, Bun/TypeScript) para del
 - `git` en `PATH`
 - [OpenCode](https://opencode.ai/) `>= v2.5.0` autenticado
 
-## Instalación
+## Instalación y registro en Antigravity
+
+### Opción recomendada: Instalación directa desde GitHub (`agy plugin install`)
+
+El repositorio incluye el servidor MCP precompilado en `dist/opencode_bridge.js` (`bun run build`), por lo que los usuarios finales **no necesitan** clonar manualmente ni ejecutar `bun install` / `node_modules/`:
 
 ```bash
-git clone https://github.com/Cesar2926/opencode-mcp-bridge.git OpenCodeSubAgent
-cd OpenCodeSubAgent
-bun install
+agy plugin install https://github.com/Cesar2926/opencode-mcp-bridge
 ```
 
 Verifica tus credenciales guardadas de OpenCode y OpenCode Go:
@@ -24,9 +26,25 @@ opencode auth list
 
 > Si solo cuentas con la capa gratuita (`opencode/*-free`) u otros modelos autenticados, configura las variables `OPENCODE_BRIDGE_*_MODELS` (ver abajo) antes de iniciar Antigravity.
 
-## Registro como plugin en Antigravity
+Para actualizar manualmente a la última versión desde GitHub:
 
-### Opción A: Clonar en el directorio global de plugins
+```bash
+agy plugin uninstall opencode-mcp-bridge
+agy plugin install https://github.com/Cesar2926/opencode-mcp-bridge
+```
+
+### Desarrollo local (clon manual)
+
+Si quieres modificar el código fuente o ejecutar tests:
+
+```bash
+git clone https://github.com/Cesar2926/opencode-mcp-bridge.git OpenCodeSubAgent
+cd OpenCodeSubAgent
+bun install
+bun run build
+```
+
+#### Opción A: Clonar en el directorio global de plugins
 
 Clona o mueve el repositorio directamente dentro de:
 
@@ -34,9 +52,7 @@ Clona o mueve el repositorio directamente dentro de:
 ~/.gemini/config/plugins/opencode-mcp-bridge/
 ```
 
-Ejecuta `bun install` dentro de esa carpeta y Antigravity lo descubrirá automáticamente.
-
-### Opción B: Registrar vía `~/.gemini/config/plugins.json`
+#### Opción B: Registrar vía `~/.gemini/config/plugins.json`
 
 Si clonaste el repositorio en otra carpeta (por ejemplo `C:/Users/<tu-usuario>/Projects/OpenCodeSubAgent`), decláralo en `~/.gemini/config/plugins.json` (UTF-8 sin BOM). El cargador escanea **un solo nivel** bajo `path`, por lo que `path` debe apuntar a la carpeta **padre** (en Windows usa ruta absoluta con `/` si `~/` no resuelve) e `include_only` al nombre exacto de la carpeta clonada:
 
@@ -141,6 +157,7 @@ El servidor refresca de forma perezosa (TTL 6 h) la lista local de `opencode mod
 ```bash
 bun run sync-models
 bun run typecheck
+bun run build
 bun test
 bun run smoke
 ```

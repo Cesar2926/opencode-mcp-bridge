@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { AgentMode, Tier } from "./bridge_core.ts";
+import { resolvePluginRoot } from "./plugin_paths.ts";
 
 export type AgentSource = "project" | "global" | "builtin";
 
@@ -325,7 +326,7 @@ export function discoverAgents(opts?: {
 } {
   const homeDir = opts?.homeDir ?? os.homedir();
   const builtinDir =
-    opts?.builtinDir ?? path.resolve(import.meta.dir, "..", "..", "agents");
+    opts?.builtinDir ?? path.join(resolvePluginRoot(), "agents");
 
   const searchDirs: Array<{ dir: string; source: AgentSource }> = [
     { dir: builtinDir, source: "builtin" },

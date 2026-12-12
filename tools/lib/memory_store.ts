@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { resolvePluginDataDir } from "./plugin_paths.ts";
 
 export interface MemoryEntry {
   topic: string;
@@ -42,10 +43,7 @@ export class SubagentMemoryStore {
     this.now = opts?.now ?? Date.now;
     this.dbPath =
       opts?.dbPath ??
-      path.join(
-        env.PLUGIN_DATA || path.resolve(import.meta.dir, "..", "..", ".cache"),
-        "memory.db",
-      );
+      path.join(resolvePluginDataDir(import.meta.dir, env), "memory.db");
 
     if (this.dbPath !== ":memory:") {
       mkdirSync(path.dirname(this.dbPath), { recursive: true });
