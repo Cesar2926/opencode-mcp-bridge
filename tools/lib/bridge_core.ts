@@ -2045,14 +2045,18 @@ export class BridgeService {
       job.stopReason = "error";
       job.stderr = err instanceof Error ? err.message : String(err);
     } finally {
-      job.status = nextStatus;
-      job.finishedAt = this.now();
       if (worktreeDir) {
-        await cleanupWorktree(job.repoPath, worktreeDir);
+        try {
+          await cleanupWorktree(job.repoPath, worktreeDir);
+        } catch {
+          // La limpieza es best-effort; no debe dejar el job en "running" ni el slot retenido
+        }
       }
       if (acquired) {
         this.releaseSlot();
       }
+      job.status = nextStatus;
+      job.finishedAt = this.now();
       for (const wake of job.waiters.splice(0)) {
         wake();
       }
