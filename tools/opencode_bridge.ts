@@ -5,6 +5,7 @@ import {
   BridgeService,
   buildModelMatrixResponse,
   cleanupStalePatches,
+  computeWatchdogEpoch,
   resolveRepo,
 } from "./lib/bridge_core.ts";
 import { createDefaultExecutor } from "./lib/cli_executor.ts";
@@ -18,8 +19,22 @@ void catalog.getSnapshot().catch((e) => {
 });
 void cleanupStalePatches().catch(() => {});
 
+const BRIDGE_VERSION = "0.3.0";
+
 const memory = new SubagentMemoryStore();
 const telemetry = new ModelTelemetryStore();
+try {
+  const epochCheck = telemetry.ensureWatchdogEpoch(
+    computeWatchdogEpoch(process.env, BRIDGE_VERSION),
+  );
+  if (epochCheck.reset) {
+    console.error(
+      `[opencode-mcp-bridge] watchdog epoch updated: cleared ${epochCheck.deletedRuns} stale model_runs`,
+    );
+  }
+} catch (e) {
+  console.error("[opencode-mcp-bridge] telemetry epoch check:", e);
+}
 const service = new BridgeService(createDefaultExecutor(), {
   catalog,
   memory,
@@ -28,7 +43,7 @@ const service = new BridgeService(createDefaultExecutor(), {
 
 const server = new McpServer({
   name: "opencode-mcp-bridge",
-  version: "0.3.0",
+  version: BRIDGE_VERSION,
 });
 
 function ok(data: unknown) {
@@ -49,11 +64,12 @@ server.registerTool(
   "spawn_opencode_agent",
   {
     description:
-      "Lanza un subagente OpenCode (`agent` explícito, `'auto'` priorizando Proyecto>Global>Built-in, o por modo) en un git worktree aislado con enrutamiento inteligente, watchdog por actividad y soporte opcional de continuación (`resume_from_job_id`).",
+      "Lanza un subagente OpenCode (`agent` explícito, `'auto'` priorizando Proyecto>Global>Built-in, o por modo) en un git worktree aislado con enrutamiento inteligente, selección opcional de `model` explícito, watchdog por actividad y soporte opcional de continuación (`resume_from_job_id`).",
     inputSchema: {
       task: z.string().min(1),
       agent: z.string().trim().min(1).optional(),
       tier: z.enum(["free", "fast", "reasoning"]).optional(),
+      model: z.string().trim().min(1).optional(),
       mode: z.enum(["readonly", "worker"]).optional(),
       max_steps: z.number().int().min(1).max(30).optional(),
       timeout_sec: z.number().int().optional(),
@@ -125,20 +141,22 @@ server.registerTool(
   "get_model_matrix",
   {
     description:
-      "Devuelve el catálogo de agentes descubiertos (`view: 'agents'`) o la matriz completa de modelos, cascadas, cooldowns, agentes y telemetría multi-día por especialista (`view: 'full'`).",
+      "Devuelve el catálogo de agentes descubiertos (`view: 'agents'`) o la matriz completa de modelos, cascadas, cooldowns, agentes y telemetría multi-día por especialista (`view: 'full'`). Admite `reset_telemetry: true` para limpiar la telemetría acumulada.",
     inputSchema: {
       repo_path: z.string().optional(),
       view: z.enum(["full", "agents"]).optional(),
       refresh: z.boolean().optional(),
+      reset_telemetry: z.boolean().optional(),
     },
   },
-  async ({ repo_path, view, refresh }) => {
+  async ({ repo_path, view, refresh, reset_telemetry }) => {
     try {
       return ok(
         await buildModelMatrixResponse({
           repoPath: repo_path,
           view,
           refresh,
+          resetTelemetry: reset_telemetry,
           env: process.env,
           catalog,
           telemetry,

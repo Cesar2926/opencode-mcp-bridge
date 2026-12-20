@@ -4,11 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { discoverAgents } from "../tools/lib/agent_registry.ts";
 import {
   BridgeService,
   buildModelMatrixResponse,
   cleanupStalePatches,
+  computeWatchdogEpoch,
   DEFAULT_TIER_MODELS,
+  detectAuthError,
+  detectGeoBlockedError,
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
   git,
@@ -3361,5 +3365,380 @@ describe("BridgeService & WorktreeManager", () => {
     } finally {
       await client.close();
     }
+  });
+});
+
+describe("Geo-block isolation & explicit model selection", () => {
+  test("detectGeoBlockedError separa 403 geo-block de fallos globales de auth", () => {
+    const geoMsg = "403 This model is not available in your country";
+    expect(detectGeoBlockedError(geoMsg)).toBe(true);
+    expect(detectAuthError(geoMsg)).toBe(false);
+    expect(
+      detectGeoBlockedError(
+        '{"type":"provider.auth","message":"This model is not available in your region","statusCode":403}',
+      ),
+    ).toBe(true);
+    expect(detectAuthError("401 invalid credential")).toBe(true);
+    expect(detectGeoBlockedError("401 invalid credential")).toBe(false);
+  });
+
+  test("ModelCatalogManager.refresh() hace fallback de sonda Go ante geo-block y excluye el modelo bloqueado", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "oc-cat-geo-"));
+    tempDirs.push(cacheDir);
+    const probed: string[] = [];
+
+    const mgr = new ModelCatalogManager({
+      cacheDir,
+      env: { OPENCODE_BRIDGE_PROFILE: "auto" },
+      listLocalModels: async () => [
+        "opencode/hy4-flash-free",
+        "opencode-go/hy4-flash",
+        "opencode-go/deepseek-v4.1-flash",
+        "opencode-go/glm-5.3-flash",
+      ],
+      fetchRemoteCatalog: async () => null,
+      probeGoModel: async (model) => {
+        probed.push(model);
+        if (model === "opencode-go/hy4-flash") {
+          return {
+            ok: false,
+            reason: "403 This model is not available in your country",
+          };
+        }
+        return { ok: true, reason: "ok" };
+      },
+    });
+
+    const snap = await mgr.refresh();
+    expect(probed[0]).toBe("opencode-go/hy4-flash");
+    expect(probed.length).toBeGreaterThanOrEqual(2);
+    expect(snap.accessMode).toBe("free+go");
+    expect(snap.profile).toBe("go");
+    expect(snap.goDetection.available).toBe(true);
+    expect(snap.goDetection.probeModel).not.toBe("opencode-go/hy4-flash");
+    expect(snap.tiers.go.fast).not.toContain("opencode-go/hy4-flash");
+    expect(snap.tiers.go.fast).toContain("opencode-go/deepseek-v4.1-flash");
+  });
+
+  test("BridgeService salta modelo Go geo-bloqueado sin degradar globalmente a free", async () => {
+    const repo = await createTempRepo();
+    let downgradeCalled = false;
+    const goFast = ["opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"];
+
+    const catalog = {
+      getEffectiveProfileSync: () => "go" as const,
+      getCachedTiersSync: (profile: "free" | "go") =>
+        profile === "go"
+          ? {
+              free: ["opencode/hy4-flash-free"],
+              fast: goFast,
+              reasoning: ["opencode-go/deepseek-v4-pro"],
+            }
+          : {
+              free: ["opencode/hy4-flash-free"],
+              fast: ["opencode/hy4-flash-free"],
+              reasoning: ["opencode/hy4-flash-free"],
+            },
+      maybeRefreshInBackground: () => {},
+      notifyGoAuthFailure: () => {
+        downgradeCalled = true;
+      },
+      getModelEntriesSync: () =>
+        goFast.map((model) => ({
+          model,
+          provider: "opencode-go" as const,
+          contextK: 1000,
+          reasoning: true,
+        })),
+    };
+
+    const exec = new MockExecutor(async (input) => {
+      if (input.model === "opencode-go/muse-ember-1.1") {
+        await Bun.write(path.join(input.worktreeDir, "geo.tmp"), "descartar");
+        return {
+          stdout: "",
+          stderr: "403 This model is not available in your country",
+        };
+      }
+      expect(await exists(path.join(input.worktreeDir, "geo.tmp"))).toBe(false);
+      return { stdout: "resuelto en deepseek go" };
+    });
+
+    const svc = new BridgeService(exec, {
+      env: { OPENCODE_BRIDGE_PROFILE: "auto" },
+      catalog,
+    });
+
+    const spawned = await svc.spawnAgent({
+      task: "hacer cambio acotado",
+      tier: "fast",
+      mode: "worker",
+      repo_path: repo,
+    });
+    const res = await waitDone(svc, spawned.job_id);
+    expect(res.status).toBe("done");
+    expect(res.model).toBe("opencode-go/deepseek-v4.1-flash");
+    expect(downgradeCalled).toBe(false);
+    expect(exec.calls.map((c) => c.model)).toEqual([
+      "opencode-go/muse-ember-1.1",
+      "opencode-go/deepseek-v4.1-flash",
+    ]);
+    expect(svc.getCooldowns()["opencode-go/muse-ember-1.1"]).toBeGreaterThan(3600);
+  });
+
+  test("BridgeService.spawnAgent({ model }) prioriza el modelo solicitado sobre telemetría", async () => {
+    const repo = await createTempRepo();
+    const goFast = [
+      "opencode-go/hy4-flash",
+      "opencode-go/glm-5.3-flash",
+      "opencode-go/deepseek-v4.1-flash",
+    ];
+
+    const catalog = {
+      getEffectiveProfileSync: () => "go" as const,
+      getCachedTiersSync: () => ({
+        free: ["opencode/hy4-flash-free"],
+        fast: goFast,
+        reasoning: ["opencode-go/deepseek-v4-pro"],
+      }),
+      maybeRefreshInBackground: () => {},
+      getModelEntriesSync: () =>
+        goFast.map((model) => ({
+          model,
+          provider: "opencode-go" as const,
+          contextK: 1000,
+          reasoning: true,
+        })),
+    };
+
+    const telemetry = {
+      recordRun: () => {},
+      orderByHealth: (models: readonly string[]) => [...models],
+      getModelStats: () => ({
+        "opencode-go/hy4-flash": {
+          totalRuns: 10,
+          okRuns: 10,
+          failedRuns: 0,
+          rateLimitedRuns: 0,
+          timedOutRuns: 0,
+          successRate: 1,
+          avgDurationMs: 1000,
+          healthy: true,
+        },
+        "opencode-go/deepseek-v4.1-flash": {
+          totalRuns: 10,
+          okRuns: 0,
+          failedRuns: 10,
+          rateLimitedRuns: 0,
+          timedOutRuns: 0,
+          successRate: 0,
+          avgDurationMs: 1000,
+          healthy: false,
+        },
+      }),
+    };
+
+    const exec = new MockExecutor(async () => ({ stdout: "ok desde deepseek" }));
+    const svc = new BridgeService(exec, {
+      env: { OPENCODE_BRIDGE_PROFILE: "go" },
+      catalog,
+      telemetry,
+    });
+
+    const spawned = await svc.spawnAgent({
+      task: "probar modelo explicito",
+      tier: "fast",
+      model: "deepseek-v4.1-flash",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    expect(spawned.requested_model).toBe("deepseek-v4.1-flash");
+
+    const res = await waitDone(svc, spawned.job_id);
+    expect(res.status).toBe("done");
+    expect(res.model).toBe("opencode-go/deepseek-v4.1-flash");
+    expect(res.routing?.requested_model).toBe("deepseek-v4.1-flash");
+    expect(exec.calls[0]?.model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
+});
+
+describe("Telemetry decay, watchdog epoch, reset_telemetry & built-in preferred_models", () => {
+  test("ModelTelemetryStore.getModelStats aplica decaimiento exponencial por recencia (vida media 6h)", () => {
+    let clock = Date.parse("2026-12-20T20:00:00.000Z");
+    const store = new ModelTelemetryStore({
+      dbPath: ":memory:",
+      now: () => clock,
+    });
+    try {
+      // 3 fallos hace 18h (peso = 0.5^(18/6) = 0.125 cada uno -> 0.375 total)
+      const tFail = clock - 18 * 3_600_000;
+      const savedNow = clock;
+      clock = tFail;
+      for (let i = 0; i < 3; i++) {
+        store.recordRun({
+          model: "opencode-go/qwen3.8-flash",
+          tier: "fast",
+          status: "timed_out",
+          durationMs: 120_000,
+        });
+      }
+      // 2 éxitos recientes (peso = 1.0 cada uno -> 2.0 total)
+      clock = savedNow;
+      for (let i = 0; i < 2; i++) {
+        store.recordRun({
+          model: "opencode-go/qwen3.8-flash",
+          tier: "fast",
+          status: "ok",
+          durationMs: 15_000,
+        });
+      }
+
+      const stats = store.getModelStats()["opencode-go/qwen3.8-flash"]!;
+      expect(stats.totalRuns).toBe(5);
+      expect(stats.okRuns).toBe(2);
+      expect(stats.timedOutRuns).toBe(3);
+      expect(stats.successRate).toBeGreaterThanOrEqual(0.6);
+      expect(stats.healthy).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("ModelTelemetryStore.ensureWatchdogEpoch limpia model_runs al cambiar epoch pero conserva agent_daily_stats", () => {
+    const store = new ModelTelemetryStore({ dbPath: ":memory:" });
+    try {
+      store.recordRun({
+        model: "opencode-go/deepseek-v4.1-flash",
+        tier: "fast",
+        status: "timed_out",
+        durationMs: 120_000,
+      });
+      store.recordAgentDailyStats({
+        agent: "implementer",
+        model: "opencode-go/deepseek-v4.1-flash",
+        status: "ok",
+        steps: 5,
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadTokens: 0,
+        costUsd: 0.001,
+      });
+
+      const epoch1 = computeWatchdogEpoch(
+        { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "300" },
+        "0.3.0",
+      );
+      const epoch2 = computeWatchdogEpoch(
+        { OPENCODE_BRIDGE_MAX_TIMEOUT_SEC: "600" },
+        "0.3.0",
+      );
+
+      // Primera inicialización con datos heredados sin epoch -> limpia model_runs
+      const first = store.ensureWatchdogEpoch(epoch1);
+      expect(first.reset).toBe(true);
+      expect(first.deletedRuns).toBe(1);
+      expect(store.getModelStats()).toEqual({});
+      expect(store.getAgentStats(7).implementer?.okRuns).toBe(1);
+
+      // Nueva corrida bajo epoch1; repetir el mismo epoch NO debe borrar nada
+      store.recordRun({
+        model: "opencode-go/deepseek-v4.1-flash",
+        tier: "fast",
+        status: "ok",
+        durationMs: 10_000,
+      });
+      const same = store.ensureWatchdogEpoch(epoch1);
+      expect(same.reset).toBe(false);
+      expect(same.deletedRuns).toBe(0);
+      expect(store.getModelStats()["opencode-go/deepseek-v4.1-flash"]?.totalRuns).toBe(1);
+
+      // Cambio de epoch -> limpia model_runs pero conserva agent_daily_stats
+      const changed = store.ensureWatchdogEpoch(epoch2);
+      expect(changed.reset).toBe(true);
+      expect(changed.previousEpoch).toBe(epoch1);
+      expect(changed.deletedRuns).toBe(1);
+      expect(store.getModelStats()).toEqual({});
+      expect(store.getAgentStats(7).implementer?.okRuns).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("buildModelMatrixResponse({ resetTelemetry: true }) limpia telemetría y devuelve telemetry_reset", async () => {
+    const store = new ModelTelemetryStore({ dbPath: ":memory:" });
+    try {
+      store.recordRun({
+        model: "opencode-go/hy4-flash",
+        tier: "fast",
+        status: "failed",
+        durationMs: 10_000,
+      });
+      store.recordAgentDailyStats({
+        agent: "implementer",
+        model: "opencode-go/hy4-flash",
+        status: "failed",
+        steps: 3,
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 0,
+        costUsd: 0.001,
+      });
+
+      const res = await buildModelMatrixResponse({
+        view: "full",
+        resetTelemetry: true,
+        env: {},
+        homeDir: os.tmpdir(),
+        builtinDir: path.resolve(import.meta.dir, "..", "agents"),
+        catalog: {
+          getSnapshot: async () => ({
+            accessMode: "free+go",
+            profile: "go",
+            profileSource: "auto",
+            goDetection: { checked: true, available: true, reason: "ok" },
+            updatedAt: new Date().toISOString(),
+            source: "opencode+remote",
+            envVars: {},
+            tiers: {
+              free: { free: [], fast: [], reasoning: [] },
+              go: { free: [], fast: [], reasoning: [] },
+            },
+            matrixMarkdown: "# test",
+          }),
+          getCachePaths: () => ({}),
+        },
+        telemetry: store,
+      });
+
+      expect(res.telemetry_reset).toEqual({ cleared: true, deleted: 2 });
+      expect(res.telemetry).toEqual({});
+      expect(res.telemetry_by_agent).toEqual({});
+    } finally {
+      store.close();
+    }
+  });
+
+  test("discoverAgents carga preferred_models de scout, doc-updater e implementer sin warnings", async () => {
+    const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-empty-home-"));
+    tempDirs.push(emptyHome);
+    const { agents, warnings } = discoverAgents({
+      homeDir: emptyHome,
+      builtinDir: path.resolve(import.meta.dir, "..", "agents"),
+    });
+    expect(warnings).toEqual([]);
+    expect(agents.get("scout")?.preferredModels).toEqual([
+      "opencode/iceman-free",
+      "opencode/hy4-flash-free",
+    ]);
+    expect(agents.get("doc-updater")?.preferredModels).toEqual([
+      "opencode/iceman-free",
+      "opencode/hy4-flash-free",
+    ]);
+    expect(agents.get("implementer")?.preferredModels).toEqual([
+      "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/qwen3.8-flash",
+      "opencode-go/hy4-flash",
+      "opencode-go/glm-5.3-flash",
+    ]);
   });
 });

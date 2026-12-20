@@ -25,20 +25,28 @@ El puente descubre agentes en precedencia `Proyecto (<repo>/.opencode/agents, .a
 
 * **Regla de cohesión:** usa `implementer` para implementar código de producción y actualizar los tests afectados dentro de un **único spawn** (no dividas código y tests del mismo slice en dos spawns).
 
+## Tamaño de slice y reparto real (ahorro de tokens)
+- **Slices de 2–3 archivos máximo por spawn:** código + su test en el mismo `implementer`. Evita mandar módulos completos de 8–10 archivos en un solo spawn (agota `max_steps` y obliga al orquestador a rehacer el trabajo).
+- **Reparto por capacidad:**
+  - **`free` (`opencode/iceman-free`, $0):** slices muy acotados de 1–2 archivos (DTOs, helpers puros, docs).
+  - **`fast` (`deepseek-v4.1-flash` / `qwen3.8-flash` / `hy4-flash` / `glm-5.3-flash`):** slices de módulo con `shell` y tests.
+- **Evita `test-writer` y `refactorer` separados** salvo casos puntuales muy acotados (absorbe los tests dentro de `implementer`).
+
 ## Enrutamiento inteligente, watchdog y continuación
 El plugin opera por defecto en modo `auto` (`OPENCODE_BRIDGE_PROFILE=auto`, con override opcional `free` o `go`):
 - **Selección inteligente híbrida (`free+go`):** cuando omites `tier`, el bridge evalúa el especialista (incluido cualquier agente personalizado), señales de extensión/complejidad de la tarea, presión reciente sobre `free` y telemetría histórica `(agent, model)` para elegir tier y modelo (sin sesgo fijo a `flash-free`). Ante `429`, `ttft_timeout`, `idle_stall` o bucle repetitivo, escala automáticamente (`free → fast → reasoning`) y conserva el progreso mediante auto-handoff interno.
 - **Overrides puntuales de `tier`:** si pasas `tier` explícito actúa como piso mínimo (puede escalar si agota cuota); usa `tier: "free"` solo si deseas iniciar en capa gratuita y `"reasoning"` para depuración compleja.
+- **Selección explícita de `model`:** opcionalmente puedes pasar `model` en `spawn_opencode_agent` (ej. `model: "opencode-go/deepseek-v4.1-flash"` o `"deepseek-v4.1-flash"`) para priorizar ese modelo exacto en el primer intento, manteniendo el resto del tier como fallback ante `429` o geo-bloqueo.
 - **Watchdog por actividad (techo `600s`):** el bridge ya no corta sesiones vivas a los `120s`; vigila arranque TTFT (`40s`), inactividad (`60s`, extendida a `120s` en `shell`/tools) y bucles (`3` repeticiones). Durante la ejecución, `get_agent_result` expone `progress` en vivo (`steps`, `elapsed_sec`, `idle_sec`, `last_event`, `active_tool`).
 
 ## Reglas obligatorias de uso
 1. Pasa siempre `repo_path` con la ruta absoluta de la raíz del workspace actual al llamar a `spawn_opencode_agent`.
-2. Para listar los agentes disponibles (incluidos overrides y personalizados `project`/`global`) sin cargar toda la matriz de modelos, llama `get_model_matrix(repo_path=..., view="agents")`. Usa `view: "full"` (default) solo cuando necesites cascadas, cooldowns o telemetría multi-día por especialista (`telemetry_by_agent`).
-3. Flujo obligatorio: `spawn_opencode_agent(agent=..., task=..., repo_path=...)` → sondear con `get_agent_result(job_id, wait_sec=30)` → revisar `diff_stat`, `stdout_summary`, `stop_reason` y `usage` → `apply_agent_changes(job_id)`.
-4. **Pauta de sondeo (long-poll):** llama `get_agent_result(job_id, wait_sec: 30)` (hasta `60`) en lugar de sondear en bucle rápido para ahorrar turnos y contexto.
+2. Para listar los agentes disponibles (incluidos overrides y personalizados `project`/`global`) sin cargar toda la matriz de modelos, llama `get_model_matrix(repo_path=..., view="agents")`. Usa `view: "full"` (default) solo cuando necesites cascadas, cooldowns o telemetría multi-día por especialista (`telemetry_by_agent`). Tras cambios de configuración o watchdog, puedes limpiar historial viejo con `get_model_matrix(reset_telemetry: true)`.
+3. Flujo obligatorio: `spawn_opencode_agent(agent=..., task=..., repo_path=...)` → sondear con `get_agent_result(job_id, wait_sec=60)` → revisar `diff_stat`, `stdout_summary`, `stop_reason` y `usage` → `apply_agent_changes(job_id)`.
+4. **Pauta de sondeo (long-poll):** llama `get_agent_result(job_id, wait_sec: 60)` (1–2 consultas por job) en lugar de sondear en bucle rápido para ahorrar turnos y contexto en el hilo principal.
 5. **Manejo de cierres parciales (`max_steps`, `idle_stall`, `loop_detected`, `hard_timeout`):** si un job se detiene con `can_resume: true`, `subagent_memory` omite el auto-guardado para no persistir salidas truncadas. Puedes continuar desde el progreso exacto llamando `spawn_opencode_agent(resume_from_job_id=job_id, task=..., repo_path=...)`, o inspeccionar `diff_preview` (`include_diff: true`) y aplicar explícitamente con `apply_agent_changes(job_id, allow_partial: true)` (obligatorio para todo parche parcial).
 6. Usa `subagent_memory` (`save` / `search` / `clear`) para compartir decisiones tácticas entre subagentes del mismo repo sin gastar tokens MCP dentro de ellos; pasa `context_topic` en `spawn_opencode_agent` cuando quieras priorizar un tema.
-7. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y `diff_preview` (`get_agent_result(job_id, wait_sec: 30, include_diff: true)`) y confirmar que el resultado coincide con lo pedido.
+7. Nunca llames a `apply_agent_changes` sin inspeccionar antes `diff_stat` y `diff_preview` (`get_agent_result(job_id, wait_sec: 60, include_diff: true)`) y confirmar que el resultado coincide con lo pedido.
 
 ## Frontera con `/swarm` y `/teamwork`
 - **Fan-out independiente** (varios archivos o módulos sin debate entre agentes): usa `opencode-mcp-bridge` directo en paralelo (con `wait_sec: 30`) o `run_workflow`; no envuelvas OpenCode dentro de workers de `/swarm` solo para sondear.

@@ -146,6 +146,8 @@ const SENSITIVE_PATH_RE = /(^|[\\/])\.env($|\.|[\\/])|\.(key|pem)$/i;
 const RATE_LIMIT_RE = /429|rate[ _]limit|quota|too many requests/i;
 const AUTH_ERROR_RE =
   /\b401\b|\b403\b|provider\.auth|subscription|invalid credential|unauthorized/i;
+const GEO_BLOCK_ERROR_RE =
+  /not available in your country|not available in your region|geo[- ]?block|region.*not supported|unsupported.*(?:country|region)/i;
 
 export function isSensitiveUntrackedPath(rel: string): boolean {
   return (
@@ -164,8 +166,42 @@ export function parseCsvEnv(raw?: string): string[] {
     .filter(Boolean);
 }
 
+export function detectGeoBlockedError(text?: string): boolean {
+  return Boolean(text && GEO_BLOCK_ERROR_RE.test(text));
+}
+
 export function detectAuthError(text?: string): boolean {
-  return Boolean(text && AUTH_ERROR_RE.test(text));
+  if (!text || detectGeoBlockedError(text)) return false;
+  return AUTH_ERROR_RE.test(text);
+}
+
+/**
+ * Resuelve un identificador de modelo explícito (completo `provider/id` o corto `id`)
+ * usando el catálogo disponible y el perfil activo como respaldo.
+ */
+export function resolveRequestedModel(
+  rawModel: string,
+  entries: readonly CatalogModelSummary[],
+  profile: ModelProfile,
+): string {
+  const trimmed = rawModel.trim();
+  if (trimmed.includes("/")) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  const matched = entries.find((e) => {
+    const full = e.model.trim().toLowerCase();
+    const slash = full.indexOf("/");
+    const idPart = slash !== -1 ? full.slice(slash + 1) : full;
+    return full === lower || idPart === lower;
+  });
+  if (matched) {
+    return matched.model;
+  }
+  if (lower.endsWith("-free") || profile === "free") {
+    return `opencode/${trimmed}`;
+  }
+  return `opencode-go/${trimmed}`;
 }
 
 export function resolveProfileConfig(
@@ -273,6 +309,24 @@ export function resolveLoopThreshold(
   env: Record<string, string | undefined> = process.env,
 ): number {
   return resolveIntEnv(env, "OPENCODE_BRIDGE_LOOP_THRESHOLD", 3, 2, 10);
+}
+
+/**
+ * Calcula una huella determinista de la versión y los límites de watchdog activos.
+ * Cuando cambia, `ModelTelemetryStore.ensureWatchdogEpoch()` invalida `model_runs` antiguos.
+ */
+export function computeWatchdogEpoch(
+  env: Record<string, string | undefined> = process.env,
+  bridgeVersion = "0.3.0",
+): string {
+  return [
+    bridgeVersion,
+    `max=${resolveMaxTimeoutSec(env)}`,
+    `ttft=${resolveTtftTimeoutSec(env)}`,
+    `idle=${resolveIdleTimeoutSec(env)}`,
+    `tool=${resolveToolIdleTimeoutSec(env)}`,
+    `loop=${resolveLoopThreshold(env)}`,
+  ].join("|");
 }
 
 export async function git(
@@ -624,6 +678,7 @@ interface JobRecord {
   agentSource: AgentSource;
   agentSelection: AgentSelectionMeta;
   requestedTier?: Tier;
+  requestedModel?: string;
   tier: Tier;
   activeTier?: Tier;
   mode: AgentMode;
@@ -692,6 +747,7 @@ export interface SpawnInput {
   task: string;
   agent?: string;
   tier?: Tier;
+  model?: string;
   mode?: AgentMode;
   max_steps?: number;
   timeout_sec?: number;
@@ -998,6 +1054,10 @@ export class BridgeService {
     if (input.tier !== undefined && !["free", "fast", "reasoning"].includes(input.tier)) {
       throw new Error(`tier inválido: ${input.tier}`);
     }
+    if (input.model !== undefined && !input.model.trim()) {
+      throw new Error("model debe ser una cadena no vacía.");
+    }
+    const requestedModel = input.model?.trim() || undefined;
     const tier = input.tier ?? profile.defaultTier;
 
     const maxSteps = input.max_steps ?? profile.maxSteps;
@@ -1036,6 +1096,7 @@ export class BridgeService {
       agentSource: profile.source,
       agentSelection,
       requestedTier: input.tier,
+      requestedModel,
       tier,
       mode: profile.mode,
       maxSteps,
@@ -1063,6 +1124,7 @@ export class BridgeService {
       agent: profile.name,
       agent_source: profile.source,
       tier,
+      ...(requestedModel ? { requested_model: requestedModel } : {}),
       mode: profile.mode,
       max_steps: maxSteps,
       repo_path: repoPath,
@@ -1208,6 +1270,17 @@ export class BridgeService {
       };
 
       const catalogEntries = this.catalog?.getModelEntriesSync?.() ?? [];
+      const resolvedModel = job.requestedModel
+        ? resolveRequestedModel(job.requestedModel, catalogEntries, currentProfile)
+        : undefined;
+      if (resolvedModel?.startsWith("opencode-go/") && currentProfile !== "go") {
+        nextStatus = "failed";
+        job.stopReason = "error";
+        job.stderr =
+          `El modelo solicitado '${resolvedModel}' requiere el perfil 'go', pero el perfil activo es 'free'. ` +
+          `Verifica tu acceso a OpenCode Go o fuerza OPENCODE_BRIDGE_PROFILE=go en la configuración del MCP.`;
+        return;
+      }
       const cachedTiers = this.catalog?.getCachedTiersSync(currentProfile);
       const freeModels = applyCandidateFilters(
         resolveTierModels(this.env, cachedTiers, currentProfile).free,
@@ -1291,8 +1364,26 @@ export class BridgeService {
         const tiersNow = this.catalog?.getCachedTiersSync(profileNow);
         const raw = resolveTierModels(this.env, tiersNow, profileNow)[tier];
         const filtered = applyCandidateFilters(raw, entriesNow);
+        const shouldPinExplicit =
+          Boolean(resolvedModel) &&
+          tier === tierCascade[0] &&
+          (job.require_zdr !== true ||
+            filterCandidateModels([resolvedModel!], entriesNow, {
+              requireZdr: true,
+            }).length > 0);
+        const pinExplicit = (orderedList: string[]) => {
+          if (!shouldPinExplicit || !resolvedModel) {
+            return { filtered, ordered: orderedList };
+          }
+          const lower = resolvedModel.toLowerCase();
+          const rest = orderedList.filter((m) => m.toLowerCase() !== lower);
+          return {
+            filtered: filtered.length > 0 ? filtered : [resolvedModel],
+            ordered: [resolvedModel, ...rest],
+          };
+        };
         if (filtered.length <= 1) {
-          return { filtered, ordered: filtered };
+          return pinExplicit(filtered);
         }
         const isEnvOverride = Boolean(this.env[TIER_ENV_KEYS[tier]]?.trim());
 
@@ -1312,7 +1403,7 @@ export class BridgeService {
         // Preserve compatibility with minimal TelemetryStoreProvider mocks that only expose orderByHealth
         if (!modelStats && this.telemetry?.orderByHealth) {
           const fallbackOrdered = this.orderModelsByHealthFallback(filtered);
-          return { filtered, ordered: fallbackOrdered };
+          return pinExplicit(fallbackOrdered);
         }
 
         const ordered = scoreCandidateModels(filtered, {
@@ -1326,7 +1417,7 @@ export class BridgeService {
           freeModelUsageCounts: freeSnapshot.modelUsageCounts,
           isEnvOverride,
         });
-        return { filtered, ordered };
+        return pinExplicit(ordered);
       };
 
       const ttftTimeoutMs = resolveTtftTimeoutSec(this.env) * 1000;
@@ -1546,6 +1637,25 @@ export class BridgeService {
               enrichedAttemptUsage,
             );
           }
+        }
+
+        const isGeoBlocked =
+          stopReason !== "completed" && detectGeoBlockedError(out.stderr);
+        if (isGeoBlocked) {
+          this.breaker.markTransientFailure(model, 6 * 3_600_000);
+          const hasProgress =
+            (out.usage?.steps ?? 0) > 0 || (out.stdout?.trim().length ?? 0) > 0;
+          if (job.mode === "worker" && !hasProgress) {
+            await resetWorktree(worktreeDir, cleanRef);
+          }
+          if (attempts < MAX_ATTEMPTS_PER_JOB && hasMoreCandidates(tierIdx)) {
+            continue;
+          }
+          nextStatus = "failed";
+          job.stopReason = "error";
+          job.stdoutSummary = truncateSummary(out.stdout ?? "");
+          job.stderr = out.stderr;
+          return;
         }
 
         if (isGoAuthDowngrade) {
@@ -1893,6 +2003,9 @@ export class BridgeService {
           ...(job.routingPlan.requestedTier
             ? { requested_tier: job.routingPlan.requestedTier }
             : {}),
+          ...(job.requestedModel
+            ? { requested_model: job.requestedModel }
+            : {}),
           effective_tier: job.activeTier ?? job.routingPlan.effectiveTier,
           ...(job.routingPlan.promotedFrom
             ? { promoted_from: job.routingPlan.promotedFrom }
@@ -2065,6 +2178,7 @@ export async function buildModelMatrixResponse(opts: {
   repoPath?: string;
   view?: "full" | "agents";
   refresh?: boolean;
+  resetTelemetry?: boolean;
   env?: Record<string, string | undefined>;
   homeDir?: string;
   builtinDir?: string;
@@ -2079,11 +2193,21 @@ export async function buildModelMatrixResponse(opts: {
   telemetry?: {
     getModelStats(): Record<string, unknown>;
     getAgentStats?(days?: number): Record<string, AgentTelemetryStats>;
+    clear?(): { deleted: number };
   };
   getCooldowns?: () => Record<string, number>;
 }): Promise<Record<string, unknown>> {
   const env = opts.env ?? process.env;
   const view = opts.view ?? "full";
+  let telemetryReset: { cleared: true; deleted: number } | undefined;
+  if (opts.resetTelemetry === true && opts.telemetry?.clear) {
+    try {
+      const cleared = opts.telemetry.clear();
+      telemetryReset = { cleared: true, deleted: cleared.deleted };
+    } catch {
+      // No bloquear la respuesta si falla la limpieza
+    }
+  }
   const resolvedRepo = opts.repoPath?.trim()
     ? await (opts.resolveRepoFn ?? resolveRepo)(opts.repoPath, env)
     : undefined;
@@ -2126,6 +2250,7 @@ export async function buildModelMatrixResponse(opts: {
       ...(resolvedRepo ? { repo_path: resolvedRepo } : {}),
       agents,
       warnings,
+      ...(telemetryReset ? { telemetry_reset: telemetryReset } : {}),
     };
   }
 
@@ -2159,5 +2284,6 @@ export async function buildModelMatrixResponse(opts: {
     agents,
     warnings,
     telemetry_by_agent: agentTelemetry,
+    ...(telemetryReset ? { telemetry_reset: telemetryReset } : {}),
   };
 }

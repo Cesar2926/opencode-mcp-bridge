@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  detectGeoBlockedError,
   detectRateLimit,
   FREE_TIER_MODELS,
   GO_TIER_MODELS,
@@ -1005,7 +1006,10 @@ export class ModelCatalogManager {
     });
 
     const hasListedGo = prelim.models.some((m) => m.provider === "opencode-go");
-    const probeModel = prelim.tiers.go.fast[0] ?? GO_TIER_MODELS.fast[0]!;
+    const probeCandidates = Array.from(
+      new Set([...prelim.tiers.go.fast, ...GO_TIER_MODELS.fast]),
+    ).slice(0, 3);
+    const geoBlockedModels = new Set<string>();
 
     let profile: ModelProfile;
     let accessMode: AccessMode;
@@ -1028,24 +1032,43 @@ export class ModelCatalogManager {
       profileSource = "auto";
       goDetection = { checked: false, available: false, reason: "no_go_models_listed" };
     } else {
-      const probe = await this.probeGoModel(probeModel);
       profileSource = "auto";
-      profile = probe.ok ? "go" : "free";
-      accessMode = probe.ok ? "free+go" : "free";
+      let resolvedProbe: GoProbeResult = { ok: false, reason: "no_probe_candidates" };
+      let resolvedProbeModel = probeCandidates[0];
+      for (const candidate of probeCandidates) {
+        const probe = await this.probeGoModel(candidate);
+        resolvedProbe = probe;
+        resolvedProbeModel = candidate;
+        if (probe.ok) {
+          break;
+        }
+        if (detectGeoBlockedError(probe.reason)) {
+          geoBlockedModels.add(candidate.toLowerCase());
+          continue;
+        }
+        break;
+      }
+      profile = resolvedProbe.ok ? "go" : "free";
+      accessMode = resolvedProbe.ok ? "free+go" : "free";
       goDetection = {
         checked: true,
-        available: probe.ok,
-        probeModel,
-        reason: probe.reason,
+        available: resolvedProbe.ok,
+        probeModel: resolvedProbeModel,
+        reason: resolvedProbe.reason,
       };
     }
+
+    const effectiveExcludeModels =
+      geoBlockedModels.size > 0
+        ? Array.from(new Set([...excludeModels, ...geoBlockedModels]))
+        : excludeModels;
 
     const classified = classifyModels(localResult.models, remoteCatalog, {
       nowUtc: nowDate,
       allowContributor,
       goModelsById,
       requireZdr,
-      excludeModels,
+      excludeModels: effectiveExcludeModels,
       profile,
       accessMode,
       profileSource,

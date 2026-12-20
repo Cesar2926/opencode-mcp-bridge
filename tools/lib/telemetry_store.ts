@@ -61,18 +61,21 @@ export interface ModelTelemetryStoreOptions {
   now?: () => number;
   maxRows?: number;
   windowMs?: number;
+  halfLifeMs?: number;
 }
 
 export interface TelemetryStatsOptions {
   minRuns?: number;
   minSuccessRate?: number;
   windowMs?: number;
+  halfLifeMs?: number;
 }
 
 const DEFAULT_MAX_ROWS = 500;
 const DEFAULT_MIN_RUNS = 3;
 const DEFAULT_MIN_SUCCESS_RATE = 0.6;
 const DEFAULT_WINDOW_MS = 24 * 3_600_000;
+const DEFAULT_HALF_LIFE_MS = 6 * 3_600_000;
 const AGENT_RETENTION_DAYS = 90;
 const MS_PER_DAY = 86_400_000;
 
@@ -100,6 +103,7 @@ interface RunRow {
   model: string;
   status: string;
   duration_ms: number;
+  created_at: number;
 }
 
 interface ModelAccumulator {
@@ -109,6 +113,8 @@ interface ModelAccumulator {
   rateLimited: number;
   timedOut: number;
   durationSum: number;
+  weightedTotal: number;
+  weightedOk: number;
 }
 
 export class ModelTelemetryStore {
@@ -116,6 +122,7 @@ export class ModelTelemetryStore {
   private readonly now: () => number;
   private readonly maxRows: number;
   private readonly windowMs: number;
+  private readonly halfLifeMs: number;
   readonly dbPath: string;
 
   constructor(opts?: ModelTelemetryStoreOptions) {
@@ -123,6 +130,15 @@ export class ModelTelemetryStore {
     this.now = opts?.now ?? Date.now;
     this.maxRows = opts?.maxRows ?? DEFAULT_MAX_ROWS;
     this.windowMs = opts?.windowMs ?? DEFAULT_WINDOW_MS;
+    const envHalfLifeHours = Number(
+      env.OPENCODE_BRIDGE_TELEMETRY_HALF_LIFE_HOURS,
+    );
+    this.halfLifeMs =
+      opts?.halfLifeMs !== undefined
+        ? opts.halfLifeMs
+        : Number.isFinite(envHalfLifeHours) && envHalfLifeHours > 0
+          ? envHalfLifeHours * 3_600_000
+          : DEFAULT_HALF_LIFE_MS;
     this.dbPath =
       opts?.dbPath ??
       path.join(resolvePluginDataDir(import.meta.dir, env), "telemetry.db");
@@ -162,6 +178,10 @@ export class ModelTelemetryStore {
         cache_read_tokens INTEGER NOT NULL DEFAULT 0,
         cost_usd REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (date_bucket, agent, model)
+      );
+      CREATE TABLE IF NOT EXISTS telemetry_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
       );
     `);
   }
@@ -449,29 +469,48 @@ export class ModelTelemetryStore {
     const minRuns = opts?.minRuns ?? DEFAULT_MIN_RUNS;
     const minSuccessRate = opts?.minSuccessRate ?? DEFAULT_MIN_SUCCESS_RATE;
     const windowMs = opts?.windowMs ?? this.windowMs;
+    const halfLifeMs = opts?.halfLifeMs ?? this.halfLifeMs;
+    const nowMs = this.now();
 
     const rows =
       Number.isFinite(windowMs) && windowMs > 0
         ? (this.db
             .query(
-              "SELECT model, status, duration_ms FROM model_runs WHERE created_at >= ?",
+              "SELECT model, status, duration_ms, created_at FROM model_runs WHERE created_at >= ?",
             )
-            .all(this.now() - windowMs) as RunRow[])
+            .all(nowMs - windowMs) as RunRow[])
         : (this.db
-            .query("SELECT model, status, duration_ms FROM model_runs")
+            .query("SELECT model, status, duration_ms, created_at FROM model_runs")
             .all() as RunRow[]);
 
     const acc = new Map<string, ModelAccumulator>();
     for (const row of rows) {
       let entry = acc.get(row.model);
       if (!entry) {
-        entry = { total: 0, ok: 0, failed: 0, rateLimited: 0, timedOut: 0, durationSum: 0 };
+        entry = {
+          total: 0,
+          ok: 0,
+          failed: 0,
+          rateLimited: 0,
+          timedOut: 0,
+          durationSum: 0,
+          weightedTotal: 0,
+          weightedOk: 0,
+        };
         acc.set(row.model, entry);
       }
+      const ageMs = Math.max(0, nowMs - row.created_at);
+      const weight =
+        Number.isFinite(halfLifeMs) && halfLifeMs > 0
+          ? Math.pow(0.5, ageMs / halfLifeMs)
+          : 1;
       entry.total++;
       entry.durationSum += row.duration_ms;
-      if (row.status === "ok") entry.ok++;
-      else if (row.status === "failed") entry.failed++;
+      entry.weightedTotal += weight;
+      if (row.status === "ok") {
+        entry.ok++;
+        entry.weightedOk += weight;
+      } else if (row.status === "failed") entry.failed++;
       else if (row.status === "rate_limited") entry.rateLimited++;
       else if (row.status === "timed_out") entry.timedOut++;
     }
@@ -479,7 +518,9 @@ export class ModelTelemetryStore {
     const result: Record<string, ModelTelemetryStats> = {};
     for (const [model, a] of acc.entries()) {
       const successRate =
-        a.total > 0 ? Math.round((a.ok / a.total) * 10_000) / 10_000 : 0;
+        a.weightedTotal > 0
+          ? Math.round((a.weightedOk / a.weightedTotal) * 10_000) / 10_000
+          : 0;
       result[model] = {
         totalRuns: a.total,
         okRuns: a.ok,
@@ -510,6 +551,43 @@ export class ModelTelemetryStore {
       (stats[model]?.healthy ?? true ? healthy : degraded).push(model);
     }
     return [...healthy, ...degraded];
+  }
+
+  clearModelRuns(): { deleted: number } {
+    const res = this.db.query("DELETE FROM model_runs").run();
+    return { deleted: res.changes };
+  }
+
+  ensureWatchdogEpoch(epoch: string): {
+    reset: boolean;
+    previousEpoch?: string;
+    deletedRuns: number;
+  } {
+    const row = this.db
+      .query("SELECT value FROM telemetry_meta WHERE key = 'watchdog_epoch'")
+      .get() as { value: string } | null;
+    const previousEpoch = row?.value;
+    if (previousEpoch === epoch) {
+      return { reset: false, previousEpoch, deletedRuns: 0 };
+    }
+    const existingCountRow = this.db
+      .query("SELECT COUNT(*) AS cnt FROM model_runs")
+      .get() as { cnt: number } | null;
+    const hasLegacyRuns = (existingCountRow?.cnt ?? 0) > 0;
+    let deletedRuns = 0;
+    if (previousEpoch !== undefined || hasLegacyRuns) {
+      deletedRuns = this.clearModelRuns().deleted;
+    }
+    this.db
+      .query(
+        "INSERT OR REPLACE INTO telemetry_meta (key, value) VALUES ('watchdog_epoch', ?)",
+      )
+      .run(epoch);
+    return {
+      reset: deletedRuns > 0 || previousEpoch !== undefined,
+      ...(previousEpoch !== undefined ? { previousEpoch } : {}),
+      deletedRuns,
+    };
   }
 
   clear(): { deleted: number } {
