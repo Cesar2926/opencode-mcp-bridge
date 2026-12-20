@@ -44,6 +44,31 @@ export interface AgentModelPerformance {
   totalCostUsd: number;
 }
 
+export interface OrchestratorOverheadStatsInput {
+  agent: string;
+  model: string;
+  taskChars: number;
+  spawnResponseChars: number;
+  resultResponseChars: number;
+  applyResponseChars: number;
+  diffPreviewChars: number;
+  polls: number;
+  estimatedTokens: number;
+}
+
+export interface OrchestratorTelemetryStats {
+  runs: number;
+  taskChars: number;
+  spawnResponseChars: number;
+  resultResponseChars: number;
+  applyResponseChars: number;
+  diffPreviewChars: number;
+  polls: number;
+  estimatedTokens: number;
+  avgEstimatedTokens: number;
+  models: Record<string, { runs: number; estimatedTokens: number }>;
+}
+
 export interface ModelTelemetryStats {
   totalRuns: number;
   okRuns: number;
@@ -182,6 +207,20 @@ export class ModelTelemetryStore {
       CREATE TABLE IF NOT EXISTS telemetry_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS orchestrator_daily_stats (
+        date_bucket TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        runs INTEGER NOT NULL DEFAULT 0,
+        task_chars INTEGER NOT NULL DEFAULT 0,
+        spawn_response_chars INTEGER NOT NULL DEFAULT 0,
+        result_response_chars INTEGER NOT NULL DEFAULT 0,
+        apply_response_chars INTEGER NOT NULL DEFAULT 0,
+        diff_preview_chars INTEGER NOT NULL DEFAULT 0,
+        polls INTEGER NOT NULL DEFAULT 0,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (date_bucket, agent, model)
       );
     `);
   }
@@ -425,6 +464,183 @@ export class ModelTelemetryStore {
     return out;
   }
 
+  recordOrchestratorDailyStats(entry: OrchestratorOverheadStatsInput): void {
+    const nowMs = this.now();
+    const dateBucket = formatUtcDateBucket(nowMs);
+    const cutoff90d = formatUtcDateBucket(
+      nowMs - (AGENT_RETENTION_DAYS - 1) * MS_PER_DAY,
+    );
+
+    const taskChars = sanitizeNonNegInt(entry.taskChars);
+    const spawnResponseChars = sanitizeNonNegInt(entry.spawnResponseChars);
+    const resultResponseChars = sanitizeNonNegInt(entry.resultResponseChars);
+    const applyResponseChars = sanitizeNonNegInt(entry.applyResponseChars);
+    const diffPreviewChars = sanitizeNonNegInt(entry.diffPreviewChars);
+    const polls = sanitizeNonNegInt(entry.polls);
+    const estimatedTokens = sanitizeNonNegInt(entry.estimatedTokens);
+
+    this.db
+      .query(
+        `INSERT INTO orchestrator_daily_stats (
+           date_bucket, agent, model, runs,
+           task_chars, spawn_response_chars, result_response_chars,
+           apply_response_chars, diff_preview_chars, polls, estimated_tokens
+         ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(date_bucket, agent, model) DO UPDATE SET
+           runs = runs + 1,
+           task_chars = task_chars + excluded.task_chars,
+           spawn_response_chars = spawn_response_chars + excluded.spawn_response_chars,
+           result_response_chars = result_response_chars + excluded.result_response_chars,
+           apply_response_chars = apply_response_chars + excluded.apply_response_chars,
+           diff_preview_chars = diff_preview_chars + excluded.diff_preview_chars,
+           polls = polls + excluded.polls,
+           estimated_tokens = estimated_tokens + excluded.estimated_tokens`,
+      )
+      .run(
+        dateBucket,
+        entry.agent,
+        entry.model,
+        taskChars,
+        spawnResponseChars,
+        resultResponseChars,
+        applyResponseChars,
+        diffPreviewChars,
+        polls,
+        estimatedTokens,
+      );
+
+    this.db
+      .query("DELETE FROM orchestrator_daily_stats WHERE date_bucket < ?")
+      .run(cutoff90d);
+  }
+
+  appendOrchestratorApply(input: {
+    agent: string;
+    model: string;
+    applyResponseChars: number;
+    estimatedTokens: number;
+  }): void {
+    const dateBucket = formatUtcDateBucket(this.now());
+    this.db
+      .query(
+        `INSERT INTO orchestrator_daily_stats (
+           date_bucket, agent, model, runs,
+           task_chars, spawn_response_chars, result_response_chars,
+           apply_response_chars, diff_preview_chars, polls, estimated_tokens
+         ) VALUES (?, ?, ?, 0, 0, 0, 0, ?, 0, 0, ?)
+         ON CONFLICT(date_bucket, agent, model) DO UPDATE SET
+           apply_response_chars = apply_response_chars + excluded.apply_response_chars,
+           estimated_tokens = estimated_tokens + excluded.estimated_tokens`,
+      )
+      .run(
+        dateBucket,
+        input.agent,
+        input.model,
+        sanitizeNonNegInt(input.applyResponseChars),
+        sanitizeNonNegInt(input.estimatedTokens),
+      );
+  }
+
+  getOrchestratorStats(days = 7): Record<string, OrchestratorTelemetryStats> {
+    const safeDays = Math.max(1, Math.floor(Number.isFinite(days) ? days : 7));
+    const cutoffDate = formatUtcDateBucket(
+      this.now() - (safeDays - 1) * MS_PER_DAY,
+    );
+
+    const rows = this.db
+      .query(
+        `SELECT
+           agent,
+           model,
+           SUM(runs) AS runs,
+           SUM(task_chars) AS task_chars,
+           SUM(spawn_response_chars) AS spawn_response_chars,
+           SUM(result_response_chars) AS result_response_chars,
+           SUM(apply_response_chars) AS apply_response_chars,
+           SUM(diff_preview_chars) AS diff_preview_chars,
+           SUM(polls) AS polls,
+           SUM(estimated_tokens) AS estimated_tokens
+         FROM orchestrator_daily_stats
+         WHERE date_bucket >= ?
+         GROUP BY agent, model`,
+      )
+      .all(cutoffDate) as Array<{
+      agent: string;
+      model: string;
+      runs: number;
+      task_chars: number;
+      spawn_response_chars: number;
+      result_response_chars: number;
+      apply_response_chars: number;
+      diff_preview_chars: number;
+      polls: number;
+      estimated_tokens: number;
+    }>;
+
+    const acc = new Map<
+      string,
+      {
+        runs: number;
+        taskChars: number;
+        spawnResponseChars: number;
+        resultResponseChars: number;
+        applyResponseChars: number;
+        diffPreviewChars: number;
+        polls: number;
+        estimatedTokens: number;
+        models: Record<string, { runs: number; estimatedTokens: number }>;
+      }
+    >();
+
+    for (const row of rows) {
+      let cur = acc.get(row.agent);
+      if (!cur) {
+        cur = {
+          runs: 0,
+          taskChars: 0,
+          spawnResponseChars: 0,
+          resultResponseChars: 0,
+          applyResponseChars: 0,
+          diffPreviewChars: 0,
+          polls: 0,
+          estimatedTokens: 0,
+          models: {},
+        };
+        acc.set(row.agent, cur);
+      }
+      cur.runs += row.runs;
+      cur.taskChars += row.task_chars;
+      cur.spawnResponseChars += row.spawn_response_chars;
+      cur.resultResponseChars += row.result_response_chars;
+      cur.applyResponseChars += row.apply_response_chars;
+      cur.diffPreviewChars += row.diff_preview_chars;
+      cur.polls += row.polls;
+      cur.estimatedTokens += row.estimated_tokens;
+      cur.models[row.model] = {
+        runs: row.runs,
+        estimatedTokens: row.estimated_tokens,
+      };
+    }
+
+    const out: Record<string, OrchestratorTelemetryStats> = {};
+    for (const [agent, item] of acc.entries()) {
+      out[agent] = {
+        runs: item.runs,
+        taskChars: item.taskChars,
+        spawnResponseChars: item.spawnResponseChars,
+        resultResponseChars: item.resultResponseChars,
+        applyResponseChars: item.applyResponseChars,
+        diffPreviewChars: item.diffPreviewChars,
+        polls: item.polls,
+        estimatedTokens: item.estimatedTokens,
+        avgEstimatedTokens:
+          item.runs > 0 ? round2(item.estimatedTokens / item.runs) : 0,
+        models: item.models,
+      };
+    }
+    return out;
+  }
+
   recordRun(input: {
     model: string;
     tier: string;
@@ -593,7 +809,13 @@ export class ModelTelemetryStore {
   clear(): { deleted: number } {
     const modelRunsRes = this.db.query("DELETE FROM model_runs").run();
     const agentStatsRes = this.db.query("DELETE FROM agent_daily_stats").run();
-    return { deleted: modelRunsRes.changes + agentStatsRes.changes };
+    const orchStatsRes = this.db
+      .query("DELETE FROM orchestrator_daily_stats")
+      .run();
+    return {
+      deleted:
+        modelRunsRes.changes + agentStatsRes.changes + orchStatsRes.changes,
+    };
   }
 
   close(): void {

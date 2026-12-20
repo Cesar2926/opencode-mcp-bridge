@@ -22477,6 +22477,22 @@ function scoreCandidateModels(models, ctx) {
 }
 
 // tools/lib/bridge_core.ts
+function estimateOrchestratorTokens(o) {
+  const total = o.taskChars + o.spawnResponseChars + o.resultResponseChars + o.applyResponseChars;
+  return Math.max(1, Math.ceil(total / 4));
+}
+function buildOrchestratorPayload(o) {
+  return {
+    task_chars: o.taskChars,
+    spawn_response_chars: o.spawnResponseChars,
+    result_response_chars: o.resultResponseChars,
+    apply_response_chars: o.applyResponseChars,
+    diff_preview_chars: o.diffPreviewChars,
+    include_diff_used: o.includeDiffUsed,
+    polls: o.polls,
+    estimated_tokens: estimateOrchestratorTokens(o)
+  };
+}
 var FREE_MODELS_CASCADE = [
   "opencode/hy4-flash-free",
   "opencode/mimo-v2.6-flash-free",
@@ -23061,10 +23077,19 @@ class BridgeService {
       stdoutSummary: "",
       applied: false,
       startedAt: this.now(),
-      waiters: []
+      waiters: [],
+      overhead: {
+        taskChars: 0,
+        spawnResponseChars: 0,
+        resultResponseChars: 0,
+        applyResponseChars: 0,
+        diffPreviewChars: 0,
+        includeDiffUsed: false,
+        polls: 0
+      }
     });
     this.runJob(jobId);
-    return {
+    const spawnPayload = {
       job_id: jobId,
       status: "running",
       agent: profile.name,
@@ -23076,6 +23101,10 @@ class BridgeService {
       repo_path: repoPath,
       ...resumeId ? { resumed_from_job_id: resumeId } : {}
     };
+    const jobRecord = this.jobs.get(jobId);
+    jobRecord.overhead.taskChars = task.length;
+    jobRecord.overhead.spawnResponseChars = JSON.stringify(spawnPayload).length;
+    return spawnPayload;
   }
   orderModelsByHealthFallback(models) {
     if (!this.telemetry || models.length <= 1)
@@ -23113,6 +23142,43 @@ class BridgeService {
         costUsd: usage?.costUsd ?? 0
       });
     } catch {}
+  }
+  persistOrchestrator(job) {
+    if (job.overheadPersisted)
+      return;
+    const model = job.modelUsed;
+    if (!model)
+      return;
+    try {
+      this.telemetry?.recordOrchestratorDailyStats?.({
+        agent: job.agentName,
+        model,
+        taskChars: job.overhead.taskChars,
+        spawnResponseChars: job.overhead.spawnResponseChars,
+        resultResponseChars: job.overhead.resultResponseChars,
+        applyResponseChars: job.overhead.applyResponseChars,
+        diffPreviewChars: job.overhead.diffPreviewChars,
+        polls: job.overhead.polls,
+        estimatedTokens: estimateOrchestratorTokens(job.overhead)
+      });
+      job.overheadPersisted = true;
+    } catch {}
+  }
+  trackApplyOverhead(job, payload) {
+    const chars = JSON.stringify(payload).length;
+    job.overhead.applyResponseChars += chars;
+    if (job.overheadPersisted) {
+      try {
+        this.telemetry?.appendOrchestratorApply?.({
+          agent: job.agentName,
+          model: job.modelUsed ?? "none",
+          applyResponseChars: chars,
+          estimatedTokens: Math.max(1, Math.ceil(chars / 4))
+        });
+      } catch {}
+    } else if (job.status !== "running") {
+      this.persistOrchestrator(job);
+    }
   }
   buildHandoffTask(baseTask, opts) {
     const snippet = opts.stdout.trim();
@@ -23362,6 +23428,15 @@ ${job.task}` : job.task
           enrichedAttemptUsage = enriched.usage;
           job.usage = enriched.usage;
           job.contextK = enriched.contextK;
+          const prev = job.totalUsage;
+          job.totalUsage = {
+            attempts: (prev?.attempts ?? 0) + 1,
+            steps: (prev?.steps ?? 0) + enriched.usage.steps,
+            inputTokens: (prev?.inputTokens ?? 0) + enriched.usage.inputTokens,
+            outputTokens: (prev?.outputTokens ?? 0) + enriched.usage.outputTokens,
+            cacheReadTokens: (prev?.cacheReadTokens ?? 0) + enriched.usage.cacheReadTokens,
+            costUsd: (prev?.costUsd ?? 0) + enriched.usage.costUsd
+          };
         }
         const stopReason = out.usage?.stoppedByMaxSteps ? "max_steps" : out.stopReason ? out.stopReason : out.timedOut ? "hard_timeout" : out.rateLimited || detectRateLimit(out.stderr) ? "rate_limited" : out.stderr ? "error" : "completed";
         lastStopReason = stopReason;
@@ -23628,6 +23703,7 @@ ${job.task}` : job.task
     const job = this.jobs.get(jobId);
     if (!job)
       throw new Error(`Job no encontrado: ${jobId}`);
+    job.overhead.polls += 1;
     let diffPreview;
     if (opts?.includeDiff && job.patchPath) {
       try {
@@ -23636,6 +23712,10 @@ ${job.task}` : job.task
       } catch {
         diffPreview = undefined;
       }
+    }
+    if (diffPreview !== undefined) {
+      job.overhead.includeDiffUsed = true;
+      job.overhead.diffPreviewChars = diffPreview.length;
     }
     let usagePayload;
     if (job.usage) {
@@ -23649,6 +23729,17 @@ ${job.task}` : job.task
         ...contextPct !== undefined ? { context_pct: contextPct } : {},
         cost_usd: round6(job.usage.costUsd),
         ...job.usage.stoppedByMaxSteps ? { stopped_by_max_steps: true } : {}
+      };
+    }
+    let usageTotalPayload;
+    if (job.totalUsage && job.totalUsage.attempts > 0) {
+      usageTotalPayload = {
+        attempts: job.totalUsage.attempts,
+        steps: job.totalUsage.steps,
+        input_tokens: job.totalUsage.inputTokens,
+        output_tokens: job.totalUsage.outputTokens,
+        cache_read_tokens: job.totalUsage.cacheReadTokens,
+        cost_usd: round6(job.totalUsage.costUsd)
       };
     }
     const nowMs = this.now();
@@ -23670,7 +23761,7 @@ ${job.task}` : job.task
       attempts: job.routingAttempts
     } : undefined;
     const canResume = job.status !== "running" && job.status !== "done" && Boolean(job.patchPath || job.stdoutSummary || job.usage?.steps);
-    return {
+    const payload = {
       job_id: job.jobId,
       status: job.status,
       ...job.stopReason ? { stop_reason: job.stopReason } : {},
@@ -23685,9 +23776,18 @@ ${job.task}` : job.task
       ...job.diffStat !== undefined ? { diff_stat: job.diffStat } : {},
       ...diffPreview !== undefined ? { diff_preview: diffPreview } : {},
       ...usagePayload ? { usage: usagePayload } : {},
+      ...usageTotalPayload ? { usage_total: usageTotalPayload } : {},
       has_patch: Boolean(job.patchPath),
       applied: job.applied,
       ...job.status !== "running" ? { can_resume: canResume } : {}
+    };
+    job.overhead.resultResponseChars += JSON.stringify(payload).length;
+    if (job.status !== "running" && !job.overheadPersisted) {
+      this.persistOrchestrator(job);
+    }
+    return {
+      ...payload,
+      orchestrator: buildOrchestratorPayload(job.overhead)
     };
   }
   async waitForAgentResult(jobId, waitSec = 0, opts) {
@@ -23722,59 +23822,63 @@ ${job.task}` : job.task
     if (!job) {
       return { job_id: jobId, applied: false, error: `Job no encontrado: ${jobId}` };
     }
+    const track = (payload) => {
+      this.trackApplyOverhead(job, payload);
+      return payload;
+    };
     if (job.mode !== "worker") {
-      return {
+      return track({
         job_id: jobId,
         applied: false,
         error: "No se pueden aplicar cambios de un job en modo 'readonly'."
-      };
+      });
     }
     if (job.applied) {
-      return {
+      return track({
         job_id: jobId,
         applied: false,
         error: "Los cambios de este job ya fueron aplicados."
-      };
+      });
     }
     if (job.status !== "done") {
       if (!job.patchPath) {
-        return {
+        return track({
           job_id: jobId,
           applied: false,
           error: `El job est\xE1 en estado '${job.status}'${job.stopReason ? ` (${job.stopReason})` : ""}, debe ser 'done'.`
-        };
+        });
       }
       if (opts?.allowPartial !== true) {
-        return {
+        return track({
           job_id: jobId,
           applied: false,
           error: `El job finaliz\xF3 en estado parcial '${job.status}'` + `${job.stopReason ? ` (${job.stopReason})` : ""}. ` + `Pasa allow_partial: true tras revisar diff_preview si deseas aplicarlo, o reanuda con resume_from_job_id.`
-        };
+        });
       }
     }
     if (!job.patchPath) {
       job.applied = true;
-      return {
+      return track({
         job_id: jobId,
         applied: true,
         message: "No hubo cambios que aplicar."
-      };
+      });
     }
     try {
       await applyPatch(job.repoPath, job.patchPath);
       job.applied = true;
       job.patchPath = undefined;
-      return {
+      return track({
         job_id: jobId,
         applied: true,
         message: "Parche aplicado limpiamente y archivo temporal eliminado."
-      };
+      });
     } catch (err) {
-      return {
+      return track({
         job_id: jobId,
         applied: false,
         error: err instanceof Error ? err.message : String(err)
-      };
+      });
     }
   }
 }
@@ -23838,6 +23942,12 @@ async function buildModelMatrixResponse(opts) {
   } catch {
     agentTelemetry = {};
   }
+  let orchestratorTelemetry = {};
+  try {
+    orchestratorTelemetry = opts.telemetry?.getOrchestratorStats?.(7) ?? {};
+  } catch {
+    orchestratorTelemetry = {};
+  }
   return {
     access_mode: snap.accessMode,
     profile: snap.profile,
@@ -23854,7 +23964,8 @@ async function buildModelMatrixResponse(opts) {
     agents,
     warnings,
     telemetry_by_agent: agentTelemetry,
-    ...telemetryReset ? { telemetry_reset: telemetryReset } : {}
+    ...telemetryReset ? { telemetry_reset: telemetryReset } : {},
+    orchestrator_overhead: orchestratorTelemetry
   };
 }
 
@@ -25501,6 +25612,20 @@ class ModelTelemetryStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS orchestrator_daily_stats (
+        date_bucket TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        runs INTEGER NOT NULL DEFAULT 0,
+        task_chars INTEGER NOT NULL DEFAULT 0,
+        spawn_response_chars INTEGER NOT NULL DEFAULT 0,
+        result_response_chars INTEGER NOT NULL DEFAULT 0,
+        apply_response_chars INTEGER NOT NULL DEFAULT 0,
+        diff_preview_chars INTEGER NOT NULL DEFAULT 0,
+        polls INTEGER NOT NULL DEFAULT 0,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (date_bucket, agent, model)
+      );
     `);
   }
   recordAgentDailyStats(entry) {
@@ -25647,6 +25772,108 @@ class ModelTelemetryStore {
     }
     return out;
   }
+  recordOrchestratorDailyStats(entry) {
+    const nowMs = this.now();
+    const dateBucket = formatUtcDateBucket(nowMs);
+    const cutoff90d = formatUtcDateBucket(nowMs - (AGENT_RETENTION_DAYS - 1) * MS_PER_DAY);
+    const taskChars = sanitizeNonNegInt(entry.taskChars);
+    const spawnResponseChars = sanitizeNonNegInt(entry.spawnResponseChars);
+    const resultResponseChars = sanitizeNonNegInt(entry.resultResponseChars);
+    const applyResponseChars = sanitizeNonNegInt(entry.applyResponseChars);
+    const diffPreviewChars = sanitizeNonNegInt(entry.diffPreviewChars);
+    const polls = sanitizeNonNegInt(entry.polls);
+    const estimatedTokens = sanitizeNonNegInt(entry.estimatedTokens);
+    this.db.query(`INSERT INTO orchestrator_daily_stats (
+           date_bucket, agent, model, runs,
+           task_chars, spawn_response_chars, result_response_chars,
+           apply_response_chars, diff_preview_chars, polls, estimated_tokens
+         ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(date_bucket, agent, model) DO UPDATE SET
+           runs = runs + 1,
+           task_chars = task_chars + excluded.task_chars,
+           spawn_response_chars = spawn_response_chars + excluded.spawn_response_chars,
+           result_response_chars = result_response_chars + excluded.result_response_chars,
+           apply_response_chars = apply_response_chars + excluded.apply_response_chars,
+           diff_preview_chars = diff_preview_chars + excluded.diff_preview_chars,
+           polls = polls + excluded.polls,
+           estimated_tokens = estimated_tokens + excluded.estimated_tokens`).run(dateBucket, entry.agent, entry.model, taskChars, spawnResponseChars, resultResponseChars, applyResponseChars, diffPreviewChars, polls, estimatedTokens);
+    this.db.query("DELETE FROM orchestrator_daily_stats WHERE date_bucket < ?").run(cutoff90d);
+  }
+  appendOrchestratorApply(input) {
+    const dateBucket = formatUtcDateBucket(this.now());
+    this.db.query(`INSERT INTO orchestrator_daily_stats (
+           date_bucket, agent, model, runs,
+           task_chars, spawn_response_chars, result_response_chars,
+           apply_response_chars, diff_preview_chars, polls, estimated_tokens
+         ) VALUES (?, ?, ?, 0, 0, 0, 0, ?, 0, 0, ?)
+         ON CONFLICT(date_bucket, agent, model) DO UPDATE SET
+           apply_response_chars = apply_response_chars + excluded.apply_response_chars,
+           estimated_tokens = estimated_tokens + excluded.estimated_tokens`).run(dateBucket, input.agent, input.model, sanitizeNonNegInt(input.applyResponseChars), sanitizeNonNegInt(input.estimatedTokens));
+  }
+  getOrchestratorStats(days = 7) {
+    const safeDays = Math.max(1, Math.floor(Number.isFinite(days) ? days : 7));
+    const cutoffDate = formatUtcDateBucket(this.now() - (safeDays - 1) * MS_PER_DAY);
+    const rows = this.db.query(`SELECT
+           agent,
+           model,
+           SUM(runs) AS runs,
+           SUM(task_chars) AS task_chars,
+           SUM(spawn_response_chars) AS spawn_response_chars,
+           SUM(result_response_chars) AS result_response_chars,
+           SUM(apply_response_chars) AS apply_response_chars,
+           SUM(diff_preview_chars) AS diff_preview_chars,
+           SUM(polls) AS polls,
+           SUM(estimated_tokens) AS estimated_tokens
+         FROM orchestrator_daily_stats
+         WHERE date_bucket >= ?
+         GROUP BY agent, model`).all(cutoffDate);
+    const acc = new Map;
+    for (const row of rows) {
+      let cur = acc.get(row.agent);
+      if (!cur) {
+        cur = {
+          runs: 0,
+          taskChars: 0,
+          spawnResponseChars: 0,
+          resultResponseChars: 0,
+          applyResponseChars: 0,
+          diffPreviewChars: 0,
+          polls: 0,
+          estimatedTokens: 0,
+          models: {}
+        };
+        acc.set(row.agent, cur);
+      }
+      cur.runs += row.runs;
+      cur.taskChars += row.task_chars;
+      cur.spawnResponseChars += row.spawn_response_chars;
+      cur.resultResponseChars += row.result_response_chars;
+      cur.applyResponseChars += row.apply_response_chars;
+      cur.diffPreviewChars += row.diff_preview_chars;
+      cur.polls += row.polls;
+      cur.estimatedTokens += row.estimated_tokens;
+      cur.models[row.model] = {
+        runs: row.runs,
+        estimatedTokens: row.estimated_tokens
+      };
+    }
+    const out = {};
+    for (const [agent, item] of acc.entries()) {
+      out[agent] = {
+        runs: item.runs,
+        taskChars: item.taskChars,
+        spawnResponseChars: item.spawnResponseChars,
+        resultResponseChars: item.resultResponseChars,
+        applyResponseChars: item.applyResponseChars,
+        diffPreviewChars: item.diffPreviewChars,
+        polls: item.polls,
+        estimatedTokens: item.estimatedTokens,
+        avgEstimatedTokens: item.runs > 0 ? round2(item.estimatedTokens / item.runs) : 0,
+        models: item.models
+      };
+    }
+    return out;
+  }
   recordRun(input) {
     const durationMs = Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : 0;
     this.db.query(`INSERT INTO model_runs (model, tier, status, duration_ms, created_at)
@@ -25757,7 +25984,10 @@ class ModelTelemetryStore {
   clear() {
     const modelRunsRes = this.db.query("DELETE FROM model_runs").run();
     const agentStatsRes = this.db.query("DELETE FROM agent_daily_stats").run();
-    return { deleted: modelRunsRes.changes + agentStatsRes.changes };
+    const orchStatsRes = this.db.query("DELETE FROM orchestrator_daily_stats").run();
+    return {
+      deleted: modelRunsRes.changes + agentStatsRes.changes + orchStatsRes.changes
+    };
   }
   close() {
     this.db.close();

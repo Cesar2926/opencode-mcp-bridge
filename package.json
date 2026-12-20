@@ -8,6 +8,7 @@
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "smoke": "bun run scripts/smoke_tiers.ts",
+    "bench": "bun run scripts/bench_overhead.ts",
     "sync-models": "bun run scripts/sync_models.ts"
   },
   "dependencies": {

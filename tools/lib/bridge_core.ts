@@ -30,6 +30,7 @@ import type {
   AgentModelPerformance,
   AgentTelemetryStats,
   ModelTelemetryStats,
+  OrchestratorOverheadStatsInput,
   TelemetryRunStatus,
 } from "./telemetry_store.ts";
 
@@ -53,6 +54,64 @@ export interface SessionUsage {
   lastStepContextTokens: number;
   costUsd: number;
   stoppedByMaxSteps: boolean;
+}
+
+/**
+ * Suma de tokens/costo/step de TODOS los intentos de un job (reintentos y
+ * handoffs incluidos). Complementa a `SessionUsage`, que refleja solo el
+ * intento final.
+ */
+export interface SessionUsageTotal {
+  attempts: number;
+  steps: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+}
+
+/**
+ * Overhead de tokens del orquestador (Antigravity) para un job, medido por
+ * proxy a partir del tráfico MCP que cruza hacia él. Se contabiliza en
+ * caracteres y se estima en tokens con `estimateOrchestratorTokens`.
+ */
+export interface OrchestratorOverhead {
+  taskChars: number;
+  spawnResponseChars: number;
+  resultResponseChars: number;
+  applyResponseChars: number;
+  diffPreviewChars: number;
+  includeDiffUsed: boolean;
+  polls: number;
+}
+
+export function estimateOrchestratorTokens(o: OrchestratorOverhead): number {
+  const total =
+    o.taskChars +
+    o.spawnResponseChars +
+    o.resultResponseChars +
+    o.applyResponseChars;
+  return Math.max(1, Math.ceil(total / 4));
+}
+
+function buildOrchestratorPayload(o: OrchestratorOverhead) {
+  return {
+    task_chars: o.taskChars,
+    spawn_response_chars: o.spawnResponseChars,
+    result_response_chars: o.resultResponseChars,
+    apply_response_chars: o.applyResponseChars,
+    diff_preview_chars: o.diffPreviewChars,
+    include_diff_used: o.includeDiffUsed,
+    polls: o.polls,
+    estimated_tokens: estimateOrchestratorTokens(o),
+  };
+}
+
+export interface ApplyAgentChangesResult {
+  job_id: string;
+  applied: boolean;
+  message?: string;
+  error?: string;
 }
 
 export interface SessionProgressEvent {
@@ -697,6 +756,7 @@ interface JobRecord {
   modelUsed?: string;
   contextK?: number;
   usage?: SessionUsage;
+  totalUsage?: SessionUsageTotal;
   liveProgress?: SessionProgressEvent;
   routingPlan?: RoutingPlan;
   routingAttempts: RoutingAttemptSummary[];
@@ -709,6 +769,8 @@ interface JobRecord {
   startedAt: number;
   finishedAt?: number;
   waiters: Array<() => void>;
+  overhead: OrchestratorOverhead;
+  overheadPersisted?: boolean;
 }
 
 function truncateSummary(text: string): string {
@@ -868,6 +930,13 @@ export interface TelemetryStoreProvider {
     days?: number,
   ): Record<string, AgentModelPerformance>;
   recordAgentDailyStats?(entry: AgentDailyStatsInput): void;
+  recordOrchestratorDailyStats?(entry: OrchestratorOverheadStatsInput): void;
+  appendOrchestratorApply?(input: {
+    agent: string;
+    model: string;
+    applyResponseChars: number;
+    estimatedTokens: number;
+  }): void;
 }
 
 const MAX_ATTEMPTS_PER_JOB = 6;
@@ -1115,10 +1184,19 @@ export class BridgeService {
       applied: false,
       startedAt: this.now(),
       waiters: [],
+      overhead: {
+        taskChars: 0,
+        spawnResponseChars: 0,
+        resultResponseChars: 0,
+        applyResponseChars: 0,
+        diffPreviewChars: 0,
+        includeDiffUsed: false,
+        polls: 0,
+      },
     });
 
     void this.runJob(jobId);
-    return {
+    const spawnPayload = {
       job_id: jobId,
       status: "running" as const,
       agent: profile.name,
@@ -1130,6 +1208,10 @@ export class BridgeService {
       repo_path: repoPath,
       ...(resumeId ? { resumed_from_job_id: resumeId } : {}),
     };
+    const jobRecord = this.jobs.get(jobId)!;
+    jobRecord.overhead.taskChars = task.length;
+    jobRecord.overhead.spawnResponseChars = JSON.stringify(spawnPayload).length;
+    return spawnPayload;
   }
 
   private orderModelsByHealthFallback(models: string[]): string[] {
@@ -1181,6 +1263,47 @@ export class BridgeService {
       });
     } catch {
       // Registro best-effort sin abortar el job
+    }
+  }
+
+  private persistOrchestrator(job: JobRecord): void {
+    if (job.overheadPersisted) return;
+    const model = job.modelUsed;
+    if (!model) return;
+    try {
+      this.telemetry?.recordOrchestratorDailyStats?.({
+        agent: job.agentName,
+        model,
+        taskChars: job.overhead.taskChars,
+        spawnResponseChars: job.overhead.spawnResponseChars,
+        resultResponseChars: job.overhead.resultResponseChars,
+        applyResponseChars: job.overhead.applyResponseChars,
+        diffPreviewChars: job.overhead.diffPreviewChars,
+        polls: job.overhead.polls,
+        estimatedTokens: estimateOrchestratorTokens(job.overhead),
+      });
+      job.overheadPersisted = true;
+    } catch {
+      // Telemetría best-effort; no aborta el job
+    }
+  }
+
+  private trackApplyOverhead(job: JobRecord, payload: unknown): void {
+    const chars = JSON.stringify(payload).length;
+    job.overhead.applyResponseChars += chars;
+    if (job.overheadPersisted) {
+      try {
+        this.telemetry?.appendOrchestratorApply?.({
+          agent: job.agentName,
+          model: job.modelUsed ?? "none",
+          applyResponseChars: chars,
+          estimatedTokens: Math.max(1, Math.ceil(chars / 4)),
+        });
+      } catch {
+        // Telemetría best-effort; no aborta el apply
+      }
+    } else if (job.status !== "running") {
+      this.persistOrchestrator(job);
     }
   }
 
@@ -1523,6 +1646,16 @@ export class BridgeService {
           enrichedAttemptUsage = enriched.usage;
           job.usage = enriched.usage;
           job.contextK = enriched.contextK;
+          const prev = job.totalUsage;
+          job.totalUsage = {
+            attempts: (prev?.attempts ?? 0) + 1,
+            steps: (prev?.steps ?? 0) + enriched.usage.steps,
+            inputTokens: (prev?.inputTokens ?? 0) + enriched.usage.inputTokens,
+            outputTokens: (prev?.outputTokens ?? 0) + enriched.usage.outputTokens,
+            cacheReadTokens:
+              (prev?.cacheReadTokens ?? 0) + enriched.usage.cacheReadTokens,
+            costUsd: (prev?.costUsd ?? 0) + enriched.usage.costUsd,
+          };
         }
 
         const stopReason: StopReason = out.usage?.stoppedByMaxSteps
@@ -1929,6 +2062,7 @@ export class BridgeService {
   getAgentResult(jobId: string, opts?: { includeDiff?: boolean }) {
     const job = this.jobs.get(jobId);
     if (!job) throw new Error(`Job no encontrado: ${jobId}`);
+    job.overhead.polls += 1;
     let diffPreview: string | undefined;
     if (opts?.includeDiff && job.patchPath) {
       try {
@@ -1940,6 +2074,10 @@ export class BridgeService {
       } catch {
         diffPreview = undefined;
       }
+    }
+    if (diffPreview !== undefined) {
+      job.overhead.includeDiffUsed = true;
+      job.overhead.diffPreviewChars = diffPreview.length;
     }
     let usagePayload:
       | {
@@ -1974,6 +2112,28 @@ export class BridgeService {
         ...(job.usage.stoppedByMaxSteps
           ? { stopped_by_max_steps: true as const }
           : {}),
+      };
+    }
+
+    let usageTotalPayload:
+      | {
+          attempts: number;
+          steps: number;
+          input_tokens: number;
+          output_tokens: number;
+          cache_read_tokens: number;
+          cost_usd: number;
+        }
+      | undefined;
+
+    if (job.totalUsage && job.totalUsage.attempts > 0) {
+      usageTotalPayload = {
+        attempts: job.totalUsage.attempts,
+        steps: job.totalUsage.steps,
+        input_tokens: job.totalUsage.inputTokens,
+        output_tokens: job.totalUsage.outputTokens,
+        cache_read_tokens: job.totalUsage.cacheReadTokens,
+        cost_usd: round6(job.totalUsage.costUsd),
       };
     }
 
@@ -2021,7 +2181,7 @@ export class BridgeService {
       job.status !== "done" &&
       Boolean(job.patchPath || job.stdoutSummary || job.usage?.steps);
 
-    return {
+    const payload = {
       job_id: job.jobId,
       status: job.status,
       ...(job.stopReason ? { stop_reason: job.stopReason } : {}),
@@ -2036,9 +2196,21 @@ export class BridgeService {
       ...(job.diffStat !== undefined ? { diff_stat: job.diffStat } : {}),
       ...(diffPreview !== undefined ? { diff_preview: diffPreview } : {}),
       ...(usagePayload ? { usage: usagePayload } : {}),
+      ...(usageTotalPayload ? { usage_total: usageTotalPayload } : {}),
       has_patch: Boolean(job.patchPath),
       applied: job.applied,
       ...(job.status !== "running" ? { can_resume: canResume } : {}),
+    };
+
+    job.overhead.resultResponseChars += JSON.stringify(payload).length;
+
+    if (job.status !== "running" && !job.overheadPersisted) {
+      this.persistOrchestrator(job);
+    }
+
+    return {
+      ...payload,
+      orchestrator: buildOrchestratorPayload(job.overhead),
     };
   }
 
@@ -2073,68 +2245,75 @@ export class BridgeService {
     return this.getAgentResult(jobId, opts);
   }
 
-  async applyAgentChanges(jobId: string, opts?: { allowPartial?: boolean }) {
+  async applyAgentChanges(
+    jobId: string,
+    opts?: { allowPartial?: boolean },
+  ): Promise<ApplyAgentChangesResult> {
     const job = this.jobs.get(jobId);
     if (!job) {
       return { job_id: jobId, applied: false, error: `Job no encontrado: ${jobId}` };
     }
+    const track = <T>(payload: T): T => {
+      this.trackApplyOverhead(job, payload);
+      return payload;
+    };
     if (job.mode !== "worker") {
-      return {
+      return track({
         job_id: jobId,
         applied: false,
         error: "No se pueden aplicar cambios de un job en modo 'readonly'.",
-      };
+      });
     }
     if (job.applied) {
-      return {
+      return track({
         job_id: jobId,
         applied: false,
         error: "Los cambios de este job ya fueron aplicados.",
-      };
+      });
     }
     if (job.status !== "done") {
       if (!job.patchPath) {
-        return {
+        return track({
           job_id: jobId,
           applied: false,
           error: `El job está en estado '${job.status}'${job.stopReason ? ` (${job.stopReason})` : ""}, debe ser 'done'.`,
-        };
+        });
       }
       if (opts?.allowPartial !== true) {
-        return {
+        return track({
           job_id: jobId,
           applied: false,
           error:
             `El job finalizó en estado parcial '${job.status}'` +
             `${job.stopReason ? ` (${job.stopReason})` : ""}. ` +
             `Pasa allow_partial: true tras revisar diff_preview si deseas aplicarlo, o reanuda con resume_from_job_id.`,
-        };
+        });
       }
     }
     if (!job.patchPath) {
       job.applied = true;
-      return {
+      return track({
         job_id: jobId,
         applied: true,
         message: "No hubo cambios que aplicar.",
-      };
+      });
     }
 
     try {
       await applyPatch(job.repoPath, job.patchPath);
       job.applied = true;
       job.patchPath = undefined;
-      return {
+      return track({
         job_id: jobId,
         applied: true,
         message: "Parche aplicado limpiamente y archivo temporal eliminado.",
-      };
+      });
     } catch (err) {
-      return {
+      return track({
         job_id: jobId,
         applied: false,
         error: err instanceof Error ? err.message : String(err),
-      };
+      });
     }
   }
 }
@@ -2194,6 +2373,7 @@ export async function buildModelMatrixResponse(opts: {
     getModelStats(): Record<string, unknown>;
     getAgentStats?(days?: number): Record<string, AgentTelemetryStats>;
     clear?(): { deleted: number };
+    getOrchestratorStats?(days?: number): Record<string, unknown>;
   };
   getCooldowns?: () => Record<string, number>;
 }): Promise<Record<string, unknown>> {
@@ -2267,6 +2447,12 @@ export async function buildModelMatrixResponse(opts: {
   } catch {
     agentTelemetry = {};
   }
+  let orchestratorTelemetry: Record<string, unknown> = {};
+  try {
+    orchestratorTelemetry = opts.telemetry?.getOrchestratorStats?.(7) ?? {};
+  } catch {
+    orchestratorTelemetry = {};
+  }
 
   return {
     access_mode: snap.accessMode,
@@ -2285,5 +2471,6 @@ export async function buildModelMatrixResponse(opts: {
     warnings,
     telemetry_by_agent: agentTelemetry,
     ...(telemetryReset ? { telemetry_reset: telemetryReset } : {}),
+    orchestrator_overhead: orchestratorTelemetry,
   };
 }

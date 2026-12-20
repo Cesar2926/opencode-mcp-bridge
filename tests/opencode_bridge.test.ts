@@ -2378,6 +2378,64 @@ describe("BridgeService & WorktreeManager", () => {
     }
   });
 
+  test("29b. usage_total suma tokens de todos los intentos y usage conserva el final", async () => {
+    const repo = await createTempRepo();
+    let attempt = 0;
+    const svc = new BridgeService(
+      new MockExecutor(() => {
+        attempt++;
+        if (attempt === 1) {
+          return {
+            stdout: "",
+            stderr: "429 rate limit",
+            rateLimited: true,
+            usage: {
+              steps: 2,
+              inputTokens: 300,
+              outputTokens: 40,
+              cacheReadTokens: 100,
+              lastStepContextTokens: 400,
+              costUsd: 0.001,
+              stoppedByMaxSteps: false,
+            },
+          };
+        }
+        return {
+          stdout: "ok",
+          usage: {
+            steps: 3,
+            inputTokens: 500,
+            outputTokens: 60,
+            cacheReadTokens: 200,
+            lastStepContextTokens: 700,
+            costUsd: 0.002,
+            stoppedByMaxSteps: false,
+          },
+        };
+      }),
+      { env: { OPENCODE_BRIDGE_FREE_MODELS: "m1,m2" } },
+    );
+
+    const spawned = await svc.spawnAgent({
+      task: "sumar intentos",
+      tier: "free",
+      mode: "readonly",
+      repo_path: repo,
+    });
+    const res = await waitDone(svc, spawned.job_id);
+    expect(res.status).toBe("done");
+    // usage refleja únicamente el intento final
+    expect(res.usage?.input_tokens).toBe(500);
+    expect(res.usage?.steps).toBe(3);
+    // usage_total suma ambos intentos
+    expect(res.usage_total?.attempts).toBe(2);
+    expect(res.usage_total?.steps).toBe(5);
+    expect(res.usage_total?.input_tokens).toBe(800);
+    expect(res.usage_total?.output_tokens).toBe(100);
+    expect(res.usage_total?.cache_read_tokens).toBe(300);
+    expect(res.usage_total?.cost_usd).toBeCloseTo(0.003, 6);
+  });
+
   test("30. spawnAgent validaciones v2, isSensitiveUntrackedPath y limpieza de opencode-cfg-*.json", async () => {
     const repo = await createTempRepo();
     const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-29-"));
