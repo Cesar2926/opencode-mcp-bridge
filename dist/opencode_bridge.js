@@ -23611,14 +23611,14 @@ ${job.task}` : job.task
       job.stopReason = "error";
       job.stderr = err instanceof Error ? err.message : String(err);
     } finally {
+      job.status = nextStatus;
+      job.finishedAt = this.now();
       if (worktreeDir) {
         await cleanupWorktree(job.repoPath, worktreeDir);
       }
       if (acquired) {
         this.releaseSlot();
       }
-      job.status = nextStatus;
-      job.finishedAt = this.now();
       for (const wake of job.waiters.splice(0)) {
         wake();
       }
